@@ -31,7 +31,7 @@ from .debounce_buffer import MessageBuffer, get_image_components
 from .gatekeeper import AtGatekeeper, Decision, extract_content, is_at_bot
 
 PLUGIN_NAME = "astrbot_plugin_at_gate"
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 DISPLAY_NAME = "智能艾特门禁与消息防抖"
 _STATE_TTL_SEC = 180.0
 
@@ -530,7 +530,12 @@ class AtGatePlugin(Star):
 
         jev = self.gatekeeper.jev_client
         if jev.api_key:
-            proto = "SystemOne" if (jev.is_jev_model and not jev.is_chat_completions) else "ChatCompletions"
+            if jev.is_decisions_api:
+                proto = "DecisionsAPI"
+            elif jev.is_jev_model and not jev.is_chat_completions:
+                proto = "SystemOne"
+            else:
+                proto = "ChatCompletions"
             jev_info = f"独立第三方API ({jev.model}, 协议={proto}, 决策调用: {self.gatekeeper.stats_jev_evaluations}次)"
         elif jev.is_available:
             chosen = self.config.get("astrbot_provider_id") or "默认主模型"

@@ -29,12 +29,17 @@ def normalize_endpoint(raw_url: str, model_name: str = "") -> str:
     if not url:
         return "https://api.typesafe.ai/v1/systemone"
 
-    if url.endswith("/systemone") or url.endswith("/chat/completions"):
+    if url.endswith("/systemone") or url.endswith("/chat/completions") or url.endswith("/decisions"):
         return url
 
     parsed = urlsplit(url)
-    is_jev_model = (not model_name) or ("jev" in model_name.lower()) or model_name.startswith("~typesafe")
+    ml = (model_name or "").lower()
+    is_decision_model = ("decision" in ml) or ("decider" in ml)
+    is_jev_model = (not model_name) or ("jev" in ml) or model_name.startswith("~typesafe")
     is_typesafe_domain = "typesafe.ai" in parsed.netloc
+
+    if is_decision_model:
+        return f"{url}/decisions"
 
     # OpenRouter 特殊缩写兼容
     if "openrouter.ai" in parsed.netloc:
@@ -155,6 +160,10 @@ class JevClient:
         return self.endpoint.endswith("/chat/completions")
 
     @property
+    def is_decisions_api(self) -> bool:
+        return self.endpoint.endswith("/decisions")
+
+    @property
     def is_jev_model(self) -> bool:
         return "jev" in self.model.lower() or self.model.startswith("~typesafe")
 
@@ -172,6 +181,8 @@ class JevClient:
         ctx = context or {}
 
         if bool(self.api_key):
+            if self.is_decisions_api:
+                return await self._eval_should_respond_via_decisions(text, ctx)
             if self.is_chat_completions or not self.is_jev_model or self._systemone_unsupported:
                 return await self._eval_should_respond_via_chat(self._effective_chat_endpoint(), text, ctx)
             return await self._eval_should_respond_via_systemone(text, ctx)
@@ -185,6 +196,114 @@ class JevClient:
                 return True, -1.0, f"native_provider_failed: {e}"
 
         return True, 1.0, "no_provider_available"
+
+    async def _post_decisions(
+        self, payload: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, str]:
+        """调用 Gemini / Relay Decisions API（/v1/decisions），含 5xx 单次重试。"""
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        started = time.monotonic()
+        try:
+            import aiohttp
+
+            session = await self._get_http_session()
+            req_timeout = aiohttp.ClientTimeout(total=self.timeout)
+            async with session.post(
+                self.endpoint, headers=headers, json=payload, allow_redirects=False, timeout=req_timeout
+            ) as response:
+                if response.status >= 500:
+                    await asyncio.sleep(0.5)
+                    async with session.post(
+                        self.endpoint, headers=headers, json=payload, allow_redirects=False, timeout=req_timeout
+                    ) as resp2:
+                        if resp2.status != 200:
+                            err_text = await resp2.text()
+                            self._record_api_call(started, False)
+                            return None, f"decisions_http_{resp2.status}: {err_text[:100]}"
+                        data = await resp2.json()
+                elif response.status != 200:
+                    err_text = await response.text()
+                    self._record_api_call(started, False)
+                    return None, f"decisions_http_{response.status}: {err_text[:100]}"
+                else:
+                    data = await response.json()
+            self._record_api_call(started, True)
+            return data, ""
+        except asyncio.TimeoutError:
+            self._record_api_call(started, False)
+            return None, f"decisions_timeout_{self.timeout}s"
+        except Exception as e:
+            self._record_api_call(started, False)
+            return None, f"decisions_exception: {e}"
+
+    async def _eval_should_respond_via_decisions(
+        self, text: str, ctx: dict[str, Any]
+    ) -> tuple[bool, float, str]:
+        bot_status = "正在生成上一轮回答" if ctx.get("bot_status") == "generating_reply" else "空闲"
+        prev_text = ctx.get("previous_text", "") or "无"
+        at_count = ctx.get("at_count", 1)
+        input_text = (
+            f"状态：机器人{bot_status}（上一轮提问：{prev_text}）。"
+            f"用户连续第{at_count}次@机器人，最新消息：{text}"
+        )
+        payload = {
+            "model": self.model,
+            "input": input_text,
+            "questions": {
+                "should_respond": {
+                    "type": "noul",
+                    "instructions": "判断聊天助手是否应当对用户最新发送的这条@消息进行独立回复。",
+                    "criteria": {
+                        "true_description": "用户提出了实质性的新提问、需求补充、变更或独立交流诉求，助手应当回复。",
+                        "false_description": "仅为等待期间的重复催促、手抖多发或无意义连点@，不需要多余回复。",
+                    },
+                }
+            },
+        }
+        data, err = await self._post_decisions(payload)
+        if not data:
+            return True, -1.0, err
+        raw_noul = (data.get("answers") or {}).get("should_respond", {}).get("noul")
+        if raw_noul is None:
+            return True, -1.0, "decisions_missing_noul"
+        score = float(raw_noul)
+        should_respond = score >= self.threshold
+        return (
+            should_respond,
+            score,
+            f"decisions_{'approved' if should_respond else 'rejected'}(noul={score:.3f},th={self.threshold})",
+        )
+
+    async def _eval_completeness_via_decisions(
+        self, text: str, has_media: bool
+    ) -> tuple[bool, float, str]:
+        payload = {
+            "model": self.model,
+            "input": f"{text}（附带图片/媒体）" if has_media else text,
+            "questions": {
+                "complete": {
+                    "type": "noul",
+                    "instructions": "用户的消息是否已经表达完整，现在适合交给聊天助手回复，无需继续等待用户补充？",
+                    "criteria": {
+                        "true_description": "独立完整的问题、请求、陈述或简短问候，助手可以开始回复。",
+                        "false_description": "未说完的条件、句子片段或明显还有后文，需要等待用户继续发送。",
+                    },
+                }
+            },
+        }
+        data, _ = await self._post_decisions(payload)
+        if not data:
+            return self._heuristic_completeness(text, has_media)
+        raw_noul = (data.get("answers") or {}).get("complete", {}).get("noul")
+        if raw_noul is None:
+            return self._heuristic_completeness(text, has_media)
+        score = float(raw_noul)
+        is_complete = score >= self.debounce_threshold
+        return (
+            is_complete,
+            score,
+            f"decisions_completeness(noul={score:.3f},th={self.debounce_threshold})",
+        )
 
     async def _eval_should_respond_via_systemone(
         self, text: str, ctx: dict[str, Any]
@@ -387,6 +506,8 @@ class JevClient:
 
         # 优先使用配置的模型进行判定
         if bool(self.api_key):
+            if self.is_decisions_api:
+                return await self._eval_completeness_via_decisions(stripped, has_media)
             if self.is_chat_completions or not self.is_jev_model or self._systemone_unsupported:
                 return await self._eval_completeness_via_chat(
                     self._effective_chat_endpoint(), stripped, has_media

@@ -520,6 +520,54 @@ class TestAtGatekeeper(unittest.IsolatedAsyncioTestCase):
         self.gk.cleanup_expired(now=now + 200.0)
         self.assertNotIn((self.umo, self.sender), self.gk._last_reply_times)
 
+    async def test_gemini_decisions_api_routing(self):
+        """原生 Gemini Decisions API 端点归一化与路由"""
+        from astrbot_plugin_at_gate.jev_client import normalize_endpoint
+
+        self.assertEqual(
+            normalize_endpoint("https://api.merut3a.top/v1", "[Studio]gemini-decision-2"),
+            "https://api.merut3a.top/v1/decisions",
+        )
+        self.assertEqual(
+            normalize_endpoint("https://api.merut3a.top/v1/decisions", "[Studio]gemini-decision-2"),
+            "https://api.merut3a.top/v1/decisions",
+        )
+        self.gk.update_config({
+            "use_jev": True,
+            "jev_api_key": "test_relay_key",
+            "jev_base_url": "https://api.merut3a.top/v1",
+            "jev_model": "[Studio]gemini-decision-2",
+            "jev_threshold": 0.5,
+            "debounce_threshold": 0.8,
+        })
+        self.assertTrue(self.gk.jev_client.is_decisions_api)
+
+        with patch.object(
+            self.gk.jev_client,
+            "_post_decisions",
+            new_callable=AsyncMock,
+            return_value=({"answers": {"should_respond": {"noul": 0.05, "type": "noul"}}}, ""),
+        ) as mock_post:
+            ok, score, reason = await self.gk.jev_client.evaluate_should_respond(
+                "怎么还没出来", {"bot_status": "generating_reply", "at_count": 2, "previous_text": "画猫"}
+            )
+            mock_post.assert_called_once()
+            self.assertFalse(ok)
+            self.assertAlmostEqual(score, 0.05, places=3)
+            self.assertIn("decisions_rejected", reason)
+
+        with patch.object(
+            self.gk.jev_client,
+            "_post_decisions",
+            new_callable=AsyncMock,
+            return_value=({"answers": {"complete": {"noul": 0.02, "type": "noul"}}}, ""),
+        ) as mock_post:
+            ok, score, reason = await self.gk.jev_client.evaluate_sentence_completeness("如果明天")
+            mock_post.assert_called_once()
+            self.assertFalse(ok)
+            self.assertAlmostEqual(score, 0.02, places=3)
+            self.assertIn("decisions_completeness", reason)
+
 
 if __name__ == "__main__":
     unittest.main()

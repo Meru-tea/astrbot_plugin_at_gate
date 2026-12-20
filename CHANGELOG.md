@@ -2,6 +2,12 @@
 
 本文件记录**使用者可见**的变化。版本号遵循 `主.次.修订`。
 
+## [v1.0.5] - 2026-12-20
+
+### 新增
+
+- **原生支持 Gemini Decisions API（`/v1/decisions`）**：当 `jev_model` 包含 `decision` / `decider` 或 `jev_base_url` 以 `/decisions` 结尾时，自动走 `/decisions` 协议（`input` + `true_description`/`false_description` + 校准概率 `noul`，0 输出 token，支持 5xx 单次重试与连接复用）；`/atgate` 状态面板同步显示 `协议=DecisionsAPI`。
+
 ## [v1.0.4] - 2026-12-20
 
 ### 修复与改进
