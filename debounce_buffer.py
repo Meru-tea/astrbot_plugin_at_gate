@@ -19,15 +19,19 @@ def image_source(image: Any) -> str:
 
 
 def get_image_components(event: Any) -> list[Any]:
-    """提取消息中的真实图片组件（纯鸭子类型）"""
+    """提取消息中的真实图片组件（纯鸭子类型，避免误抓语音/视频/文件）"""
     message = getattr(getattr(event, "message_obj", None), "message", None) or []
-    return [
-        part for part in message
-        if getattr(part, "type", None) == "Image"
-        or "Image" in type(part).__name__
-        or hasattr(part, "url")
-        or hasattr(part, "file")
-    ]
+    result: list[Any] = []
+    for part in message:
+        if isinstance(part, dict):
+            if str(part.get("type") or "").lower() == "image":
+                result.append(part)
+            continue
+        comp_type = str(getattr(part, "type", "") or "").lower()
+        cname = type(part).__name__
+        if comp_type == "image" or "Image" in cname:
+            result.append(part)
+    return result
 
 
 @dataclass

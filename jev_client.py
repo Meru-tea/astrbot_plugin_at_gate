@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -59,9 +60,18 @@ class JevClient:
         provider_getter: Callable[[], Any] | None = None,
     ) -> None:
         self.provider_getter = provider_getter
+        self._http_session: Any = None
+        self._http_loop: Any = None
+        self._systemone_unsupported: bool = False
+        self.stats_api_calls: int = 0
+        self.stats_api_failures: int = 0
+        self.stats_api_latency_ms_total: float = 0.0
+        self.stats_fast_path_hits: int = 0
         self.update_config(config or {})
 
     def update_config(self, config: dict[str, Any]) -> None:
+        prev_endpoint = getattr(self, "endpoint", None)
+        prev_model = getattr(self, "model", None)
         self.enabled: bool = bool(config.get("use_jev", True))
         self.api_key: str = (
             str(config.get("jev_api_key", "") or "").strip()
@@ -78,10 +88,56 @@ class JevClient:
         if "openrouter.ai" in self.endpoint and "jev" in self.model.lower() and not ("/" in self.model or self.model.startswith("~")):
             self.model = f"typesafe/{self.model}"
 
-        self.threshold: float = float(config.get("jev_threshold", 0.5))
-        self.debounce_threshold: float = float(config.get("debounce_threshold", 0.8))
+        if self.endpoint != prev_endpoint or self.model != prev_model:
+            self._systemone_unsupported = False
+
+        self.threshold: float = max(0.0, min(float(config.get("jev_threshold", 0.5)), 1.0))
+        self.debounce_threshold: float = max(0.0, min(float(config.get("debounce_threshold", 0.8)), 1.0))
         self.timeout: float = max(1.0, min(float(config.get("jev_timeout_seconds", 5.0)), 30.0))
         self.judge_all: bool = bool(config.get("jev_judge_all", False))
+
+    async def _get_http_session(self) -> Any:
+        """复用 aiohttp ClientSession，避免每次判定都新建 TCP/TLS 连接。"""
+        import aiohttp
+
+        loop = asyncio.get_running_loop()
+        if (
+            self._http_session is None
+            or self._http_session.closed
+            or self._http_loop is not loop
+        ):
+            self._http_session = aiohttp.ClientSession()
+            self._http_loop = loop
+        return self._http_session
+
+    async def close(self) -> None:
+        session = self._http_session
+        self._http_session = None
+        self._http_loop = None
+        if session is not None and not session.closed:
+            try:
+                await session.close()
+            except Exception:
+                pass
+
+    def _effective_chat_endpoint(self) -> str:
+        if self._systemone_unsupported and self.endpoint.endswith("/systemone"):
+            return self.endpoint.replace("/systemone", "/chat/completions")
+        return self.endpoint
+
+    def _record_api_call(self, started: float, ok: bool) -> None:
+        self.stats_api_calls += 1
+        self.stats_api_latency_ms_total += (time.monotonic() - started) * 1000.0
+        if not ok:
+            self.stats_api_failures += 1
+
+    @property
+    def avg_latency_ms(self) -> float:
+        return (
+            self.stats_api_latency_ms_total / self.stats_api_calls
+            if self.stats_api_calls > 0
+            else 0.0
+        )
 
     @property
     def is_available(self) -> bool:
@@ -116,8 +172,8 @@ class JevClient:
         ctx = context or {}
 
         if bool(self.api_key):
-            if self.is_chat_completions or not self.is_jev_model:
-                return await self._eval_should_respond_via_chat(self.endpoint, text, ctx)
+            if self.is_chat_completions or not self.is_jev_model or self._systemone_unsupported:
+                return await self._eval_should_respond_via_chat(self._effective_chat_endpoint(), text, ctx)
             return await self._eval_should_respond_via_systemone(text, ctx)
 
         if self.reuse_astrbot_provider and self.provider_getter is not None:
@@ -157,29 +213,37 @@ class JevClient:
         payload = {"model": self.model, "state": state, "questions": questions}
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
 
+        started = time.monotonic()
         try:
             import aiohttp
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout)) as session:
-                async with session.post(self.endpoint, headers=headers, json=payload, allow_redirects=False) as response:
-                    if response.status == 404:
-                        fallback_chat_url = self.endpoint.replace("/systemone", "/chat/completions")
-                        return await self._eval_should_respond_via_chat(fallback_chat_url, text, ctx)
-                    if response.status != 200:
-                        err_text = await response.text()
-                        return True, -1.0, f"jev_http_{response.status}: {err_text[:100]}"
-                    data = await response.json()
+            session = await self._get_http_session()
+            req_timeout = aiohttp.ClientTimeout(total=self.timeout)
+            async with session.post(self.endpoint, headers=headers, json=payload, allow_redirects=False, timeout=req_timeout) as response:
+                if response.status == 404:
+                    self._systemone_unsupported = True
+                    fallback_chat_url = self.endpoint.replace("/systemone", "/chat/completions")
+                    return await self._eval_should_respond_via_chat(fallback_chat_url, text, ctx)
+                if response.status != 200:
+                    err_text = await response.text()
+                    self._record_api_call(started, False)
+                    return True, -1.0, f"jev_http_{response.status}: {err_text[:100]}"
+                data = await response.json()
 
             answers = data.get("answers", {}).get("should_respond", {})
             raw_noul = answers.get("noul")
             if raw_noul is None:
+                self._record_api_call(started, False)
                 return True, -1.0, "jev_missing_noul"
 
             score = float(raw_noul)
             should_respond = score >= self.threshold
+            self._record_api_call(started, True)
             return should_respond, score, f"jev_{'approved' if should_respond else 'rejected'}(noul={score:.3f},th={self.threshold})"
         except asyncio.TimeoutError:
+            self._record_api_call(started, False)
             return True, -1.0, f"jev_timeout_{self.timeout}s"
         except Exception as e:
+            self._record_api_call(started, False)
             return True, -1.0, f"jev_exception: {e}"
 
     async def _eval_should_respond_via_chat(
@@ -213,30 +277,41 @@ class JevClient:
         }
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
 
+        started = time.monotonic()
         try:
             import aiohttp
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout)) as session:
-                async with session.post(endpoint, headers=headers, json=payload, allow_redirects=False) as response:
-                    if response.status >= 500:
-                        await asyncio.sleep(0.5)
-                        async with session.post(endpoint, headers=headers, json=payload, allow_redirects=False) as resp2:
-                            if resp2.status != 200:
-                                err_text = await resp2.text()
-                                return True, -1.0, f"chat_http_{resp2.status}: {err_text[:100]}"
-                            data = await resp2.json()
-                    elif response.status != 200:
-                        err_text = await response.text()
-                        return True, -1.0, f"chat_http_{response.status}: {err_text[:100]}"
-                    else:
-                        data = await response.json()
+            session = await self._get_http_session()
+            req_timeout = aiohttp.ClientTimeout(total=self.timeout)
+            async with session.post(endpoint, headers=headers, json=payload, allow_redirects=False, timeout=req_timeout) as response:
+                if response.status >= 500:
+                    await asyncio.sleep(0.5)
+                    async with session.post(endpoint, headers=headers, json=payload, allow_redirects=False, timeout=req_timeout) as resp2:
+                        if resp2.status != 200:
+                            err_text = await resp2.text()
+                            self._record_api_call(started, False)
+                            return True, -1.0, f"chat_http_{resp2.status}: {err_text[:100]}"
+                        data = await resp2.json()
+                elif response.status != 200:
+                    err_text = await response.text()
+                    self._record_api_call(started, False)
+                    return True, -1.0, f"chat_http_{response.status}: {err_text[:100]}"
+                else:
+                    data = await response.json()
             choices = data.get("choices", [])
             if not choices:
+                self._record_api_call(started, False)
                 return True, -1.0, "chat_empty_choices"
             content = choices[0].get("message", {}).get("content", "").strip()
-            return self._parse_json_result(content, field_name="should_respond", source="chat")
+            res = self._parse_json_result(
+                content, field_name="should_respond", source="chat", threshold=self.threshold
+            )
+            self._record_api_call(started, res[1] >= 0.0)
+            return res
         except asyncio.TimeoutError:
+            self._record_api_call(started, False)
             return True, -1.0, f"chat_timeout_{self.timeout}s"
         except Exception as e:
+            self._record_api_call(started, False)
             return True, -1.0, f"chat_exception: {e}"
 
     async def _eval_should_respond_via_provider(
@@ -260,15 +335,23 @@ class JevClient:
             f"{text}\n"
         )
         try:
-            kwargs = {"prompt": user_prompt, "system_prompt": system_prompt, "temperature": 0.1}
+            kwargs: dict[str, Any] = {
+                "prompt": user_prompt,
+                "system_prompt": system_prompt,
+                "temperature": 0.1,
+                "max_tokens": 120,
+            }
             if self.astrbot_model_name:
                 kwargs["model"] = self.astrbot_model_name
-            resp = await asyncio.wait_for(
-                provider.text_chat(**kwargs),
-                timeout=self.timeout,
-            )
+            try:
+                resp = await asyncio.wait_for(provider.text_chat(**kwargs), timeout=self.timeout)
+            except TypeError:
+                kwargs.pop("max_tokens", None)
+                resp = await asyncio.wait_for(provider.text_chat(**kwargs), timeout=self.timeout)
             content = getattr(resp, "completion_text", "") or str(resp)
-            return self._parse_json_result(content, field_name="should_respond", source="native_llm")
+            return self._parse_json_result(
+                content, field_name="should_respond", source="native_llm", threshold=self.threshold
+            )
         except asyncio.TimeoutError:
             return True, -1.0, f"native_timeout_{self.timeout}s"
         except Exception as e:
@@ -295,10 +378,19 @@ class JevClient:
         if not stripped:
             return False, 0.0, "empty_text"
 
+        # 高确定度完整消息本地短路（0 延迟、免 API 调用）：
+        # 句末标点结尾或常用独立应答/问候词直接放行
+        fast = self._fast_complete_check(stripped)
+        if fast is not None:
+            self.stats_fast_path_hits += 1
+            return fast
+
         # 优先使用配置的模型进行判定
         if bool(self.api_key):
-            if self.is_chat_completions or not self.is_jev_model:
-                return await self._eval_completeness_via_chat(self.endpoint, stripped, has_media)
+            if self.is_chat_completions or not self.is_jev_model or self._systemone_unsupported:
+                return await self._eval_completeness_via_chat(
+                    self._effective_chat_endpoint(), stripped, has_media
+                )
             return await self._eval_completeness_via_systemone(stripped, has_media)
 
         # 零配置复用原生 Provider
@@ -335,26 +427,33 @@ class JevClient:
         payload = {"model": self.model, "state": state, "questions": questions}
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
 
+        started = time.monotonic()
         try:
             import aiohttp
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout)) as session:
-                async with session.post(self.endpoint, headers=headers, json=payload, allow_redirects=False) as response:
-                    if response.status == 404:
-                        fallback_chat_url = self.endpoint.replace("/systemone", "/chat/completions")
-                        return await self._eval_completeness_via_chat(fallback_chat_url, text, has_media)
-                    if response.status != 200:
-                        return self._heuristic_completeness(text, has_media)
-                    data = await response.json()
+            session = await self._get_http_session()
+            req_timeout = aiohttp.ClientTimeout(total=self.timeout)
+            async with session.post(self.endpoint, headers=headers, json=payload, allow_redirects=False, timeout=req_timeout) as response:
+                if response.status == 404:
+                    self._systemone_unsupported = True
+                    fallback_chat_url = self.endpoint.replace("/systemone", "/chat/completions")
+                    return await self._eval_completeness_via_chat(fallback_chat_url, text, has_media)
+                if response.status != 200:
+                    self._record_api_call(started, False)
+                    return self._heuristic_completeness(text, has_media)
+                data = await response.json()
 
             answers = data.get("answers", {}).get("complete", {})
             raw_noul = answers.get("noul")
             if raw_noul is None:
+                self._record_api_call(started, False)
                 return self._heuristic_completeness(text, has_media)
 
             score = float(raw_noul)
             is_complete = score >= self.debounce_threshold
+            self._record_api_call(started, True)
             return is_complete, score, f"jev_completeness(noul={score:.3f},th={self.debounce_threshold})"
         except Exception:
+            self._record_api_call(started, False)
             return self._heuristic_completeness(text, has_media)
 
     async def _eval_completeness_via_chat(
@@ -381,20 +480,43 @@ class JevClient:
         }
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
 
+        started = time.monotonic()
         try:
             import aiohttp
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout)) as session:
-                async with session.post(endpoint, headers=headers, json=payload, allow_redirects=False) as response:
-                    if response.status != 200:
-                        return self._heuristic_completeness(text, has_media)
+            session = await self._get_http_session()
+            req_timeout = aiohttp.ClientTimeout(total=self.timeout)
+            async with session.post(endpoint, headers=headers, json=payload, allow_redirects=False, timeout=req_timeout) as response:
+                if response.status >= 500:
+                    await asyncio.sleep(0.5)
+                    async with session.post(endpoint, headers=headers, json=payload, allow_redirects=False, timeout=req_timeout) as resp2:
+                        if resp2.status != 200:
+                            self._record_api_call(started, False)
+                            return self._heuristic_completeness(text, has_media)
+                        data = await resp2.json()
+                elif response.status != 200:
+                    self._record_api_call(started, False)
+                    return self._heuristic_completeness(text, has_media)
+                else:
                     data = await response.json()
 
             choices = data.get("choices", [])
             if not choices:
+                self._record_api_call(started, False)
                 return self._heuristic_completeness(text, has_media)
             content = choices[0].get("message", {}).get("content", "").strip()
-            return self._parse_json_result(content, field_name="is_complete", source="chat_debounce")
+            res = self._parse_json_result(
+                content,
+                field_name="is_complete",
+                source="chat_debounce",
+                threshold=self.debounce_threshold,
+            )
+            if res[1] < 0.0:
+                self._record_api_call(started, False)
+                return self._heuristic_completeness(text, has_media)
+            self._record_api_call(started, True)
+            return res
         except Exception:
+            self._record_api_call(started, False)
             return self._heuristic_completeness(text, has_media)
 
     async def _eval_completeness_via_provider(
@@ -410,17 +532,48 @@ class JevClient:
         )
         user_prompt = f"待判定内容：\n{text}"
         try:
-            kwargs = {"prompt": user_prompt, "system_prompt": system_prompt, "temperature": 0.1}
+            kwargs: dict[str, Any] = {
+                "prompt": user_prompt,
+                "system_prompt": system_prompt,
+                "temperature": 0.1,
+                "max_tokens": 120,
+            }
             if self.astrbot_model_name:
                 kwargs["model"] = self.astrbot_model_name
-            resp = await asyncio.wait_for(
-                provider.text_chat(**kwargs),
-                timeout=self.timeout,
-            )
+            try:
+                resp = await asyncio.wait_for(provider.text_chat(**kwargs), timeout=self.timeout)
+            except TypeError:
+                kwargs.pop("max_tokens", None)
+                resp = await asyncio.wait_for(provider.text_chat(**kwargs), timeout=self.timeout)
             content = getattr(resp, "completion_text", "") or str(resp)
-            return self._parse_json_result(content, field_name="is_complete", source="native_debounce")
+            res = self._parse_json_result(
+                content,
+                field_name="is_complete",
+                source="native_debounce",
+                threshold=self.debounce_threshold,
+            )
+            if res[1] < 0.0:
+                return self._heuristic_completeness(text, has_media)
+            return res
         except Exception:
             return self._heuristic_completeness(text, has_media)
+
+    def _fast_complete_check(self, text: str) -> tuple[bool, float, str] | None:
+        """高确定度完整句子本地短路（跳过外部 API 往返以降低首字延迟）。"""
+        t = text.strip()
+        if not t:
+            return None
+        terminal_puncts = ("。", "！", "!", "？", "?", "～", "~")
+        if any(t.endswith(p) for p in terminal_puncts) and len(t) >= 2:
+            return True, 0.95, "rule_terminal_punct"
+        common_complete_words = (
+            "晚安", "早安", "午安", "好的", "好", "在吗", "在么", "你好", "您好",
+            "hi", "hello", "收到", "谢谢", "谢啦", "多谢", "再见", "拜拜", "是的",
+            "对", "行", "可以", "ok", "okay",
+        )
+        if t.lower() in common_complete_words:
+            return True, 0.95, "rule_common_greeting"
+        return None
 
     def _heuristic_completeness(self, text: str, has_media: bool) -> tuple[bool, float, str]:
         """启发式规则兜底：零延迟零成本"""
@@ -458,22 +611,53 @@ class JevClient:
 
         return True, 0.85, "rule_default_complete"
 
+    @staticmethod
+    def _parse_bool(value: Any, default: bool = True) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ("true", "1", "yes", "y", "on"):
+                return True
+            if low in ("false", "0", "no", "n", "off"):
+                return False
+        return default
+
     def _parse_json_result(
-        self, content: str, field_name: str, source: str
+        self,
+        content: str,
+        field_name: str,
+        source: str,
+        threshold: float | None = None,
     ) -> tuple[bool, float, str]:
-        match = re.search(r"\{.*\}", content, re.DOTALL)
-        if not match:
-            return True, -1.0, f"{source}_invalid_json: {content[:40]}"
-        try:
-            res = json.loads(match.group(0))
-        except Exception as e:
-            return True, -1.0, f"{source}_json_err: {e}"
+        cleaned = re.sub(r"<think>.*?</think>", "", str(content or ""), flags=re.DOTALL).strip()
+        res: dict[str, Any] | None = None
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(cleaned):
+            if ch != "{":
+                continue
+            try:
+                candidate, _ = decoder.raw_decode(cleaned[idx:])
+            except Exception:
+                continue
+            if isinstance(candidate, dict):
+                res = candidate
+                break
+        if res is None:
+            return True, -1.0, f"{source}_invalid_json: {cleaned[:40]}"
 
-        decision = bool(res.get(field_name, True))
+        raw_decision = self._parse_bool(res.get(field_name, True), True)
         try:
-            confidence = float(res.get("confidence", 0.9 if decision else 0.1))
+            confidence = float(res.get("confidence", 0.9 if raw_decision else 0.1))
         except Exception:
-            confidence = 0.9 if decision else 0.1
+            confidence = 0.9 if raw_decision else 0.1
+        confidence = max(0.0, min(1.0, confidence))
 
-        score = confidence if decision else (1.0 - confidence)
-        return decision, score, f"{source}_{'approved' if decision else 'rejected'}(conf={confidence:.2f})"
+        score = confidence if raw_decision else (1.0 - confidence)
+        if threshold is not None:
+            decision = score >= float(threshold)
+        else:
+            decision = raw_decision
+        return decision, score, f"{source}_{'approved' if decision else 'rejected'}(score={score:.2f},conf={confidence:.2f})"

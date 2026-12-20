@@ -18,20 +18,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Set
 
-from astrbot.api import AstrBotConfig, logger
+from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, register
 
-from .debounce_buffer import MessageBuffer, get_image_components, image_source
+from .debounce_buffer import MessageBuffer, get_image_components
 from .gatekeeper import AtGatekeeper, Decision, extract_content, is_at_bot
 
 PLUGIN_NAME = "astrbot_plugin_at_gate"
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 DISPLAY_NAME = "智能艾特门禁与消息防抖"
+_STATE_TTL_SEC = 180.0
 
 
 @register(
@@ -54,11 +56,17 @@ class AtGatePlugin(Star):
         self.buffers: Dict[str, MessageBuffer] = {}
         self.waiting_sessions: Set[str] = set()
         self.monitor_tasks: Dict[str, asyncio.Task] = {}
-        self.skip_debounce_msg_ids: Set[str] = set()
+        self.skip_debounce_msg_ids: Dict[str, float] = {}
         self.pending_llm_sessions: Set[str] = set()
         self.discard_next_response: Set[str] = set()
-        self.should_cancel_msg_ids: Set[str] = set()
+        self.should_cancel_msg_ids: Dict[str, float] = {}
         self.waiting_msg_ids: Dict[str, str] = {}
+        self._replay_seq: int = 0
+
+        # 防抖可观测统计
+        self.stats_debounce_buffered: int = 0
+        self.stats_debounce_merged: int = 0
+        self.stats_debounce_timeout_replayed: int = 0
 
         self._cleanup_task: asyncio.Task[None] | None = None
         self._start_cleanup_loop()
@@ -99,7 +107,9 @@ class AtGatePlugin(Star):
             while True:
                 try:
                     await asyncio.sleep(60.0)
-                    self.gatekeeper.cleanup_expired()
+                    now = time.time()
+                    self.gatekeeper.cleanup_expired(now)
+                    self._cleanup_debounce_state(now)
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
@@ -107,14 +117,77 @@ class AtGatePlugin(Star):
 
         self._cleanup_task = asyncio.create_task(_loop())
 
+    def _cleanup_debounce_state(self, now: float | None = None) -> None:
+        ts = now if now is not None else time.time()
+        for store in (self.skip_debounce_msg_ids, self.should_cancel_msg_ids):
+            expired = [mid for mid, seen_ts in store.items() if ts - seen_ts > _STATE_TTL_SEC]
+            for mid in expired:
+                store.pop(mid, None)
+        stale_bufs = [
+            key
+            for key, buf in self.buffers.items()
+            if (ts - buf.last_update) > max(self.debounce_timeout * 4.0, _STATE_TTL_SEC)
+            and key not in self.monitor_tasks
+        ]
+        for key in stale_bufs:
+            self.buffers.pop(key, None)
+            self.waiting_sessions.discard(key)
+            self.pending_llm_sessions.discard(key)
+            self.discard_next_response.discard(key)
+            self.waiting_msg_ids.pop(key, None)
+
     async def terminate(self) -> None:
+        tasks: list[asyncio.Task[Any]] = []
         if self._cleanup_task and not self._cleanup_task.done():
             self._cleanup_task.cancel()
+            tasks.append(self._cleanup_task)
         for task in list(self.monitor_tasks.values()):
             if not task.done():
                 task.cancel()
+                tasks.append(task)
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
         self.monitor_tasks.clear()
+        self.buffers.clear()
+        self.waiting_sessions.clear()
+        self.skip_debounce_msg_ids.clear()
+        self.should_cancel_msg_ids.clear()
+        self.waiting_msg_ids.clear()
+        self.pending_llm_sessions.clear()
+        self.discard_next_response.clear()
+        await self.gatekeeper.jev_client.close()
         logger.info(f"[{DISPLAY_NAME}] 插件已卸载")
+
+    def _debounce_key(self, event: AstrMessageEvent) -> str:
+        """群聊按 (session_id, sender_id) 隔离防抖缓冲，避免多人群聊串话与吞回复。"""
+        session_id = str(getattr(event, "session_id", "") or "")
+        try:
+            is_private = bool(event.is_private_chat())
+        except Exception:
+            is_private = False
+        if is_private:
+            return session_id
+        try:
+            sender_id = str(event.get_sender_id() or "")
+        except Exception:
+            sender_id = ""
+        return f"{session_id}:{sender_id}" if sender_id else session_id
+
+    @staticmethod
+    def _is_slash_command(event: AstrMessageEvent, raw_text: str) -> bool:
+        """判断是否为显式斜杠命令（如 /atgate /投喂 /电费），避免被门禁误拦。"""
+        obj = getattr(event, "message_obj", None)
+        raw_msg = getattr(obj, "raw_message", None)
+        if isinstance(raw_msg, dict):
+            for k in ("raw_message", "message"):
+                v = raw_msg.get(k)
+                if isinstance(v, str) and v.lstrip().startswith("/"):
+                    return True
+        if str(raw_text or "").lstrip().startswith("/"):
+            return True
+        msg_str = str(getattr(event, "message_str", "") or "")
+        return msg_str.lstrip().startswith("/")
 
     def _get_buffer(self, session_id: str) -> MessageBuffer:
         if session_id not in self.buffers:
@@ -158,7 +231,8 @@ class AtGatePlugin(Star):
             umo = getattr(event, "unified_msg_origin", "")
             sender_id = str(event.get_sender_id() or "")
             if umo:
-                self.gatekeeper.mark_run_done(umo, sender_id)
+                succeeded = response is not None and not getattr(response, "error", None)
+                self.gatekeeper.mark_run_done(umo, sender_id, succeeded=succeeded)
         except Exception as e:
             logger.debug(f"[{DISPLAY_NAME}] on_agent_done failed: {e}")
 
@@ -180,6 +254,10 @@ class AtGatePlugin(Star):
         sender_id = str(event.get_sender_id() or "")
         raw_text, has_media = extract_content(event)
 
+        # 斜杠命令（如 /atgate、/投喂、/电费）一律豁免门禁
+        if self._is_slash_command(event, raw_text):
+            return
+
         decision: Decision = await self.gatekeeper.evaluate(
             umo=umo,
             sender_id=sender_id,
@@ -195,6 +273,8 @@ class AtGatePlugin(Star):
                     f"sender={sender_id} umo={umo} at_count={decision.at_count} text={raw_text!r}"
                 )
             event.stop_event()
+            with contextlib.suppress(Exception):
+                event.should_call_llm(True)
 
     # ==================== 2. 前置消息防抖合并 (Debounce) ====================
 
@@ -204,24 +284,24 @@ class AtGatePlugin(Star):
         if not self.enable_debounce or not self._match_scope(event):
             return
 
-        session_id = event.session_id
+        deb_key = self._debounce_key(event)
         msg_id = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")
 
         if msg_id in self.skip_debounce_msg_ids:
             return
 
-        if session_id in self.waiting_msg_ids:
-            old_msg_id = self.waiting_msg_ids[session_id]
-            self.should_cancel_msg_ids.add(old_msg_id)
+        if deb_key in self.waiting_msg_ids:
+            old_msg_id = self.waiting_msg_ids[deb_key]
+            self.should_cancel_msg_ids[old_msg_id] = time.time()
 
-        self.waiting_msg_ids[session_id] = msg_id
+        self.waiting_msg_ids[deb_key] = msg_id
 
-        if session_id in self.monitor_tasks:
-            self.monitor_tasks[session_id].cancel()
-            self.monitor_tasks.pop(session_id, None)
+        if deb_key in self.monitor_tasks:
+            self.monitor_tasks[deb_key].cancel()
+            self.monitor_tasks.pop(deb_key, None)
 
-        if session_id in self.pending_llm_sessions:
-            self.discard_next_response.add(session_id)
+        if deb_key in self.pending_llm_sessions:
+            self.discard_next_response.add(deb_key)
 
     @filter.on_llm_request(priority=100)
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
@@ -229,31 +309,32 @@ class AtGatePlugin(Star):
         if not self.enable_debounce or not self._match_scope(event):
             return
 
-        session_id = event.session_id
+        deb_key = self._debounce_key(event)
         msg_id = str(getattr(getattr(event, "message_obj", None), "message_id", "") or "")
         message_text = (getattr(event, "message_str", "") or "").strip()
         if not message_text and not req.image_urls:
             return
-        if self.waiting_msg_ids.get(session_id) == msg_id:
-            self.waiting_msg_ids.pop(session_id, None)
+        if self.waiting_msg_ids.get(deb_key) == msg_id:
+            self.waiting_msg_ids.pop(deb_key, None)
 
         # 优先检查取消标记
         if msg_id in self.should_cancel_msg_ids:
-            self.should_cancel_msg_ids.discard(msg_id)
-            buffer = self._get_buffer(session_id)
+            self.should_cancel_msg_ids.pop(msg_id, None)
+            buffer = self._get_buffer(deb_key)
             buffer.add(message_text, event, req.image_urls)
-            self.waiting_sessions.add(session_id)
+            self.waiting_sessions.add(deb_key)
+            self.stats_debounce_buffered += 1
             event.stop_event()
             return
 
         # 跳过重放的完整消息
         if msg_id in self.skip_debounce_msg_ids:
-            self.skip_debounce_msg_ids.discard(msg_id)
-            self.pending_llm_sessions.add(session_id)
+            self.skip_debounce_msg_ids.pop(msg_id, None)
+            self.pending_llm_sessions.add(deb_key)
             return
 
-        buffer = self._get_buffer(session_id)
-        should_merge = (session_id in self.waiting_sessions) or (session_id in self.pending_llm_sessions)
+        buffer = self._get_buffer(deb_key)
+        should_merge = (deb_key in self.waiting_sessions) or (deb_key in self.pending_llm_sessions)
 
         if should_merge:
             buffer.add(message_text, event, req.image_urls)
@@ -265,23 +346,25 @@ class AtGatePlugin(Star):
                 full_text, has_media=has_images
             )
 
-            if is_complete and session_id not in self.waiting_msg_ids:
-                if session_id in self.monitor_tasks:
-                    self.monitor_tasks[session_id].cancel()
-                    self.monitor_tasks.pop(session_id, None)
+            if is_complete and deb_key not in self.waiting_msg_ids:
+                if deb_key in self.monitor_tasks:
+                    self.monitor_tasks[deb_key].cancel()
+                    self.monitor_tasks.pop(deb_key, None)
 
-                self.waiting_sessions.discard(session_id)
+                self.waiting_sessions.discard(deb_key)
                 req.prompt = full_text
-                self.discard_next_response.discard(session_id)
-                self.pending_llm_sessions.add(session_id)
+                self.discard_next_response.discard(deb_key)
+                self.pending_llm_sessions.add(deb_key)
+                self.stats_debounce_merged += 1
                 logger.debug(f"[{DISPLAY_NAME}] [防抖合并发送]: {full_text} (score={score:.2f}, reason={reason})")
                 return
             else:
                 # 仍不完整，阻止当前单独响应，继续监控等待
                 event.stop_event()
-                if self.debounce_timeout > 0 and session_id not in self.monitor_tasks:
-                    self.monitor_tasks[session_id] = asyncio.create_task(
-                        self._monitor_session(session_id, self.debounce_timeout)
+                self.stats_debounce_buffered += 1
+                if self.debounce_timeout > 0 and deb_key not in self.monitor_tasks:
+                    self.monitor_tasks[deb_key] = asyncio.create_task(
+                        self._monitor_session(deb_key, self.debounce_timeout)
                     )
                 return
 
@@ -295,46 +378,47 @@ class AtGatePlugin(Star):
             full_text, has_media=has_images
         )
 
-        if is_complete and session_id not in self.waiting_msg_ids:
+        if is_complete and deb_key not in self.waiting_msg_ids:
             # 完整，直接通过
-            self.discard_next_response.discard(session_id)
-            self.pending_llm_sessions.add(session_id)
+            self.discard_next_response.discard(deb_key)
+            self.pending_llm_sessions.add(deb_key)
             return
         else:
             # 句子不完整，拦截并开启防抖等待窗口
             event.stop_event()
-            self.waiting_sessions.add(session_id)
+            self.waiting_sessions.add(deb_key)
+            self.stats_debounce_buffered += 1
             logger.debug(f"[{DISPLAY_NAME}] [防抖拦截等待]: {full_text} (score={score:.2f}, reason={reason})")
 
-            if self.debounce_timeout > 0 and session_id not in self.monitor_tasks:
-                self.monitor_tasks[session_id] = asyncio.create_task(
-                    self._monitor_session(session_id, self.debounce_timeout)
+            if self.debounce_timeout > 0 and deb_key not in self.monitor_tasks:
+                self.monitor_tasks[deb_key] = asyncio.create_task(
+                    self._monitor_session(deb_key, self.debounce_timeout)
                 )
 
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse) -> None:
         """模型响应完成回调：清理已发送完成的缓冲区"""
-        session_id = event.session_id
-        self.pending_llm_sessions.discard(session_id)
+        deb_key = self._debounce_key(event)
+        self.pending_llm_sessions.discard(deb_key)
 
-        if session_id in self.discard_next_response:
-            self.discard_next_response.discard(session_id)
+        if deb_key in self.discard_next_response:
+            self.discard_next_response.discard(deb_key)
             event.stop_event()
             return
 
-        if session_id in self.buffers:
-            self.buffers[session_id].clear()
-        self.waiting_sessions.discard(session_id)
+        if deb_key in self.buffers:
+            self.buffers[deb_key].clear()
+        self.waiting_sessions.discard(deb_key)
 
-    async def _monitor_session(self, session_id: str, timeout_seconds: float) -> None:
+    async def _monitor_session(self, deb_key: str, timeout_seconds: float) -> None:
         """监控会话超时，超时后自动重放合并后的完整消息"""
         try:
             await asyncio.sleep(timeout_seconds)
 
-            if session_id not in self.waiting_sessions:
+            if deb_key not in self.waiting_sessions:
                 return
 
-            buffer = self.buffers.get(session_id)
+            buffer = self.buffers.get(deb_key)
             if not buffer:
                 return
 
@@ -345,10 +429,11 @@ class AtGatePlugin(Star):
             if (not full_text and not saved_images) or not saved_event:
                 return
 
-            logger.debug(f"[{DISPLAY_NAME}] [防抖等待超时，合并触发]: {session_id} -> {full_text}")
+            logger.debug(f"[{DISPLAY_NAME}] [防抖等待超时，合并触发]: {deb_key} -> {full_text}")
 
             if await self._send_fake_event(saved_event, full_text, images=saved_images):
-                self.waiting_sessions.discard(session_id)
+                self.waiting_sessions.discard(deb_key)
+                self.stats_debounce_timeout_replayed += 1
                 buffer.clear()
 
         except asyncio.CancelledError:
@@ -356,8 +441,8 @@ class AtGatePlugin(Star):
         except Exception as e:
             logger.error(f"[{DISPLAY_NAME}] 防抖超时发送失败: {e}")
         finally:
-            if self.monitor_tasks.get(session_id) is asyncio.current_task():
-                self.monitor_tasks.pop(session_id, None)
+            if self.monitor_tasks.get(deb_key) is asyncio.current_task():
+                self.monitor_tasks.pop(deb_key, None)
 
     async def _send_fake_event(
         self, original_event: AstrMessageEvent, message_text: str, *, images=None
@@ -398,12 +483,14 @@ class AtGatePlugin(Star):
             )
 
             orig_id = getattr(getattr(original_event, "message_obj", None), "message_id", 0)
+            self._replay_seq += 1
+            unique_num = (int(time.time() * 1000) + self._replay_seq) % 2147483647
             if isinstance(orig_id, int) and orig_id > 0:
-                new_msg_id = (orig_id + 1) % 2147483647
+                new_msg_id: Any = unique_num
             elif isinstance(orig_id, str) and orig_id.isdigit():
-                new_msg_id = str((int(orig_id) + 1) % 2147483647)
+                new_msg_id = str(unique_num)
             else:
-                new_msg_id = f"{orig_id}_r{int(time.time())}"
+                new_msg_id = f"{orig_id}_r{unique_num}"
 
             new_message = await StarTools.create_message(
                 type=msg_type_str,
@@ -416,8 +503,8 @@ class AtGatePlugin(Star):
                 message_id=new_msg_id,
             )
 
-            self.skip_debounce_msg_ids.add(new_message.message_id)
-            replay_id = new_message.message_id
+            replay_id = str(new_message.message_id)
+            self.skip_debounce_msg_ids[replay_id] = time.time()
 
             await StarTools.create_event(
                 abm=new_message,
@@ -428,7 +515,7 @@ class AtGatePlugin(Star):
 
         except Exception as e:
             if replay_id is not None:
-                self.skip_debounce_msg_ids.discard(replay_id)
+                self.skip_debounce_msg_ids.pop(replay_id, None)
             logger.error(f"[{DISPLAY_NAME}] 重放事件失败: {e}")
             return False
 
@@ -461,6 +548,8 @@ class AtGatePlugin(Star):
             f"• 纯空@拦截: {'开启' if self.gatekeeper.suppress_empty_at else '关闭'}\n"
             f"• 生成期抑制: {'开启' if self.gatekeeper.suppress_during_active_run else '关闭'}\n"
             f"• 回复保护期: {self.gatekeeper.cooldown_after_reply_sec:.0f} 秒\n"
+            f"• 防抖统计: 截留 {self.stats_debounce_buffered} / 合并 {self.stats_debounce_merged} / 超时重放 {self.stats_debounce_timeout_replayed} / 短路 {jev.stats_fast_path_hits}\n"
+            f"• 分类 API: 调用 {jev.stats_api_calls} / 失败 {jev.stats_api_failures} / 平均耗时 {jev.avg_latency_ms:.0f}ms\n"
             f"• 门禁拦截总计: {self.gatekeeper.stats_intercepted_total} 次\n"
         )
         if self.gatekeeper.stats_intercepted_by_reason:

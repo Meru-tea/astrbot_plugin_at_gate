@@ -451,6 +451,75 @@ class TestAtGatekeeper(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(res)
             self.assertEqual(score, 0.3)
 
+    def test_parse_json_threshold_and_bool_string(self):
+        """修复：严格解析布尔字符串、剥离 think 块并按阈值判定"""
+        jc = self.gk.jev_client
+        jc.threshold = 0.5
+        jc.debounce_threshold = 0.8
+
+        dec, score, _ = jc._parse_json_result(
+            '{"should_respond": "false", "confidence": 0.9}',
+            field_name="should_respond",
+            source="chat",
+            threshold=0.5,
+        )
+        self.assertFalse(dec)
+        self.assertAlmostEqual(score, 0.1, places=3)
+
+        # confidence=0.6 低于 debounce_threshold=0.8 → 应判定未完结
+        dec2, score2, _ = jc._parse_json_result(
+            '<think>思考 {not json}</think>{"is_complete": true, "confidence": 0.6}',
+            field_name="is_complete",
+            source="chat_debounce",
+            threshold=0.8,
+        )
+        self.assertFalse(dec2)
+        self.assertAlmostEqual(score2, 0.6, places=3)
+
+        # 无效 JSON 返回 score=-1.0
+        _, score3, _ = jc._parse_json_result(
+            "invalid text", field_name="is_complete", source="chat_debounce", threshold=0.8
+        )
+        self.assertLess(score3, 0.0)
+
+    def test_get_image_components_ignores_audio_video_file(self):
+        """修复：不把带 url/file 的语音/视频/文件误判为图片"""
+        from astrbot_plugin_at_gate.debounce_buffer import get_image_components
+
+        class MockVoice:
+            type = "Record"
+            url = "https://example.com/a.amr"
+
+        class MockFile:
+            type = "File"
+            file = "/tmp/doc.pdf"
+
+        img = MockImage()
+        img.url = "https://example.com/pic.png"
+        ev = SimpleNamespace(message_obj=SimpleNamespace(message=[MockVoice(), MockFile(), img]))
+        got = get_image_components(ev)
+        self.assertEqual(len(got), 1)
+        self.assertIs(got[0], img)
+
+    async def test_reason_bucket_normalized_and_reply_times_cleaned(self):
+        """修复：拦截原因字典归一化不膨胀 + cleanup_expired 清理 _last_reply_times"""
+        now = 10000.0
+        self.gk.mark_run_begin(self.umo, self.sender, now=now)
+        self.gk.mark_run_done(self.umo, self.sender, now=now + 1.0, succeeded=False)
+        self.assertNotIn((self.umo, self.sender), self.gk._last_reply_times)
+
+        self.gk.mark_run_begin(self.umo, self.sender, now=now + 2.0)
+        self.gk.mark_run_done(self.umo, self.sender, now=now + 3.0, succeeded=True)
+        self.assertIn((self.umo, self.sender), self.gk._last_reply_times)
+
+        self.gk._intercept("jev_rejected(p=0.111,count=2)", (self.umo, self.sender), now + 4.0, "", False, True, 0.111)
+        self.gk._intercept("jev_rejected(p=0.222,count=3)", (self.umo, self.sender), now + 5.0, "", False, True, 0.222)
+        self.assertEqual(self.gk.stats_intercepted_by_reason.get("jev_rejected"), 2)
+        self.assertEqual(len(self.gk.stats_intercepted_by_reason), 1)
+
+        self.gk.cleanup_expired(now=now + 200.0)
+        self.assertNotIn((self.umo, self.sender), self.gk._last_reply_times)
+
 
 if __name__ == "__main__":
     unittest.main()

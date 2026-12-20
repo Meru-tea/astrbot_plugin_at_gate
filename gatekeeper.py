@@ -49,7 +49,7 @@ def is_at_bot(event: Any) -> bool:
     message = getattr(message_obj, "message", []) or []
     for comp in message:
         cname = type(comp).__name__
-        if cname in ("At", "AtComp", "AtAll") or "At" in cname or hasattr(comp, "qq"):
+        if cname in ("At", "AtComp", "AtAll") or "At" in cname:
             qq = str(getattr(comp, "qq", ""))
             if qq in (self_id, "all") or getattr(comp, "all", False):
                 return True
@@ -148,8 +148,15 @@ class AtGatekeeper:
             self._active_umo_runs[umo] = set()
         self._active_umo_runs[umo].add(str(sender_id))
 
-    def mark_run_done(self, umo: str, sender_id: str, now: float | None = None) -> None:
-        """记录某个 UMO / 发送者的 Agent 执行结束，记录回复完成时间戳"""
+    def mark_run_done(
+        self,
+        umo: str,
+        sender_id: str,
+        now: float | None = None,
+        *,
+        succeeded: bool = True,
+    ) -> None:
+        """记录某个 UMO / 发送者的 Agent 执行结束；仅成功完成时启动冷却期"""
         ts = now if now is not None else time.time()
         key = (umo, str(sender_id))
         self._active_runs.pop(key, None)
@@ -158,7 +165,8 @@ class AtGatekeeper:
             self._active_umo_runs[umo].discard(str(sender_id))
             if not self._active_umo_runs[umo]:
                 self._active_umo_runs.pop(umo, None)
-        self._last_reply_times[key] = ts
+        if succeeded:
+            self._last_reply_times[key] = ts
 
     def clean_text(self, text: str) -> str:
         """清理纯文本（去除首尾空白、常见 At 标记残留）"""
@@ -328,14 +336,15 @@ class AtGatekeeper:
         score: float | None = None,
     ) -> Decision:
         self.stats_intercepted_total += 1
-        self.stats_intercepted_by_reason[reason] = (
-            self.stats_intercepted_by_reason.get(reason, 0) + 1
+        bucket = reason.split("(", 1)[0]
+        self.stats_intercepted_by_reason[bucket] = (
+            self.stats_intercepted_by_reason.get(bucket, 0) + 1
         )
         count = len(self._history.get(key, []))
         return Decision(should_block=True, reason=reason, at_count=count, is_active_run=is_active, score=score)
 
     def cleanup_expired(self, now: float | None = None) -> None:
-        """定期清理过期历史记录与超时状态"""
+        """定期清理过期历史、冷却记录与超时状态"""
         ts = now if now is not None else time.time()
         cutoff = ts - self.window_seconds
 
@@ -349,6 +358,13 @@ class AtGatekeeper:
 
         for key in expired_keys:
             self._history.pop(key, None)
+
+        reply_ttl = max(self.window_seconds, self.cooldown_after_reply_sec, 60.0)
+        expired_replies = [
+            k for k, last_ts in self._last_reply_times.items() if ts - last_ts > reply_ttl
+        ]
+        for k in expired_replies:
+            self._last_reply_times.pop(k, None)
 
         expired_runs = [k for k, start_ts in self._active_runs.items() if ts - start_ts > 180.0]
         for k in expired_runs:
