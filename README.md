@@ -128,6 +128,7 @@ git clone https://github.com/Meru-tea/astrbot_plugin_at_gate.git
 | `use_jev` | `true` | 是否启用语义意图与完整度模型决策 |
 | `astrbot_provider_id` | `空` | 指定使用 AstrBot 内部已配置的模型 ID（留空使用默认主模型） |
 | `astrbot_model_name` | `空` | 可选覆盖 AstrBot 内部模型的具体名称 |
+| `reuse_astrbot_provider` | `true` | 未填 `jev_api_key` 时是否复用 AstrBot 主模型判定（关闭后完全不调用模型） |
 | `jev_api_key` | `空` | 独立第三方模型 API Key（留空则自动走 AstrBot 内部模型） |
 | `jev_base_url` | `https://api.typesafe.ai/v1` | 独立模型接口地址（支持 OpenRouter, 硅基流动, DeepSeek 等） |
 | `jev_model` | `jev-latest` | 模型名称（非 JEV 会自动切换为 Chat Completions 协议） |

@@ -48,6 +48,12 @@
     "default": "",
     "hint": "可选。当指定的 Provider 支持多个模型时，填具体模型名进行指定覆盖。"
   },
+  "reuse_astrbot_provider": {
+    "description": "未填独立 API Key 时复用 AstrBot 主模型判定",
+    "type": "bool",
+    "default": true,
+    "hint": "开启时若未填写 jev_api_key，则复用 AstrBot 后台已配置的大模型做意图与完整度判定；关闭后完全不调用任何模型，仅使用本地规则。"
+  },
   "jev_api_key": {
     "description": "独立第三方模型 API Key（可选）",
     "type": "string",

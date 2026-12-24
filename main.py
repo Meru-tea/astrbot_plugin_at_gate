@@ -31,7 +31,7 @@ from .debounce_buffer import MessageBuffer, get_image_components
 from .gatekeeper import AtGatekeeper, Decision, extract_content, is_at_bot
 
 PLUGIN_NAME = "astrbot_plugin_at_gate"
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 DISPLAY_NAME = "智能艾特门禁与消息防抖"
 _STATE_TTL_SEC = 180.0
 

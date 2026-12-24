@@ -85,7 +85,7 @@ class JevClient:
         self.model: str = str(config.get("jev_model", "") or "jev-latest").strip()
         self.astrbot_provider_id: str = str(config.get("astrbot_provider_id", "") or "").strip()
         self.astrbot_model_name: str = str(config.get("astrbot_model_name", "") or "").strip()
-        self.reuse_astrbot_provider: bool = bool(config.get("reuse_astrbot_provider", True)) or (not bool(self.api_key))
+        self.reuse_astrbot_provider: bool = bool(config.get("reuse_astrbot_provider", True))
         raw_base = config.get("jev_base_url", "")
         self.raw_base_url: str = str(raw_base or "").strip().rstrip("/")
         self.endpoint: str = normalize_endpoint(self.raw_base_url, self.model)
@@ -503,6 +503,10 @@ class JevClient:
         if fast is not None:
             self.stats_fast_path_hits += 1
             return fast
+
+        # use_jev=false：关闭语义决策，完整度判定直接走本地规则，不发起任何模型调用
+        if not self.enabled:
+            return self._heuristic_completeness(stripped, has_media)
 
         # 优先使用配置的模型进行判定
         if bool(self.api_key):

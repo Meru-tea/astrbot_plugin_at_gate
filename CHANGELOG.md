@@ -2,6 +2,13 @@
 
 本文件记录**使用者可见**的变化。版本号遵循 `主.次.修订`。
 
+## [v1.0.6] - 2026-12-24
+
+### 修复与改进
+
+- **修复 `use_jev=false` 关不掉模型调用**：此前只有 `evaluate_should_respond()` 检查 `use_jev` 开关，句子完整度判定仍会按 `api_key` / 原生 Provider 发起真实模型请求（最长阻塞 `jev_timeout_seconds`），与「关闭后 0 API 开销」的承诺不符。现在完整度判定在 `use_jev=false` 时直接走本地规则，不发起任何调用。
+- **新增 `reuse_astrbot_provider` 配置项**：此前该开关只存在于代码中且恒为真（`or (not bool(self.api_key))` 使其无法关闭）。现在可在面板中关闭「未填 Key 时复用 AstrBot 主模型」，关闭后完全由本地规则判定。
+
 ## [v1.0.5] - 2026-12-20
 
 ### 新增

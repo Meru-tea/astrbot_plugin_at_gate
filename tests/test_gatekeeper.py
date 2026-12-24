@@ -376,6 +376,49 @@ class TestAtGatekeeper(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(d.should_block)
         self.assertIn("jev_rejected", d.reason)
 
+    async def test_use_jev_disabled_skips_model_calls(self):
+        """修复：use_jev=false 时完整度判定也必须走纯规则，不发起任何模型调用"""
+        from astrbot_plugin_at_gate.jev_client import JevClient
+
+        provider = SimpleNamespace(text_chat=AsyncMock())
+        jc = JevClient({"use_jev": False}, provider_getter=lambda: provider)
+        ok, _, reason = await jc.evaluate_sentence_completeness("我想问一下那个")
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("rule_"))
+        provider.text_chat.assert_not_called()
+
+        jc = JevClient(
+            {
+                "use_jev": False,
+                "jev_api_key": "si-test-key",
+                "jev_base_url": "https://api.deepseek.com/v1",
+                "jev_model": "deepseek-chat",
+            }
+        )
+        self.assertTrue(jc.is_chat_completions)
+        with patch.object(
+            jc, "_eval_completeness_via_chat", new_callable=AsyncMock
+        ) as mock_chat:
+            ok, _, reason = await jc.evaluate_sentence_completeness("我想问一下那个")
+        mock_chat.assert_not_called()
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("rule_"))
+
+    async def test_reuse_native_provider_can_be_disabled(self):
+        """reuse_astrbot_provider=false 时不再复用 AstrBot 主模型"""
+        from astrbot_plugin_at_gate.jev_client import JevClient
+
+        provider = SimpleNamespace(text_chat=AsyncMock())
+        jc = JevClient(
+            {"use_jev": True, "reuse_astrbot_provider": False},
+            provider_getter=lambda: provider,
+        )
+        self.assertFalse(jc.is_available)
+        ok, _, reason = await jc.evaluate_sentence_completeness("我想问一下那个")
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("rule_"))
+        provider.text_chat.assert_not_called()
+
     # ==================== 防抖功能测试 ====================
 
     def test_message_buffer(self):
