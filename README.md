@@ -138,6 +138,11 @@ git clone https://github.com/Meru-tea/astrbot_plugin_at_gate.git
 | `suppress_during_active_run` | `true` | 生成期间是否抑制催促词与空 @ 连点 |
 | `cooldown_after_reply_sec` | `5` | 回复发出后的保护期秒数（拦截网络延迟到达的空 @） |
 | `allow_distinct_questions` | `true` | 规则兜底模式下是否放行明显的新提问 |
+| `at_threshold` | `2` | 多次 @ 触发阈值（窗口内 @ 次数大于该值才开始评估，默认第 3 次起） |
+| `window_seconds` | `30` | 连续 @ 的滑动统计窗口秒数，超时后计数重置 |
+| `min_distinct_length` | `3` | 规则兜底判定「明显新问题」的最小字符数 |
+| `rush_keywords` | `?,？,??,？？,在吗,…` | 逗号分隔的催促词库，规则兜底命中即视作无意义催促 |
+| `jev_judge_all` | `false` | 纯空 @ 是否也交给模型判定（关闭时走 0 Token 规则快速拦截） |
 | `log_intercept` | `true` | 是否在日志中打印详细的拦截原因与统计 |
 
 ---
