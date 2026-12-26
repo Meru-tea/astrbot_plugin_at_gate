@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/AstrBot-4.24%2B-4b6bfb?style=flat-square" alt="AstrBot 4.24+">
-  <img src="https://img.shields.io/badge/Version-v1.0.3-52c41a?style=flat-square" alt="v1.0.3">
+  <img src="https://img.shields.io/badge/Version-v1.1.0-52c41a?style=flat-square" alt="v1.1.0">
   <img src="https://img.shields.io/badge/Decision-JEV%20%7C%20OpenAI%20%7C%20Native-722ed1?style=flat-square" alt="Decision Engines">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3fb950?style=flat-square" alt="MIT"></a>
 </p>
@@ -143,28 +143,49 @@ git clone https://github.com/Meru-tea/astrbot_plugin_at_gate.git
 | `min_distinct_length` | `3` | 规则兜底判定「明显新问题」的最小字符数 |
 | `rush_keywords` | `?,？,??,？？,在吗,…` | 逗号分隔的催促词库，规则兜底命中即视作无意义催促 |
 | `jev_judge_all` | `false` | 纯空 @ 是否也交给模型判定（关闭时走 0 Token 规则快速拦截） |
+| `debounce_max_total_wait` | `20.0` | 防抖最大累计等待上限（秒），防止持续连发无限重置（`0` 不限制） |
+| `debounce_max_messages` | `6` | 防抖最大缓冲条数，达到后立即合并放行（`0` 不限制） |
+| `debounce_max_chars` | `500` | 防抖最大缓冲字符数，达到后立即合并放行（`0` 不限制） |
+| `debounce_adaptive_window` | `true` | 根据完整度分数动态缩放等待时间，兼顾低延迟与防抢答 |
+| `active_run_feedback_mode` | `none` | 生成期拦截低打扰反馈模式（`none` / `reaction` / `text`） |
+| `active_run_feedback_after` | `2` | 单轮生成期累计拦截达到多少次后触发反馈 |
+| `active_run_feedback_emoji` | `⏳` | `reaction` 模式的表情回应符号（OneBot 可填数字 emoji_id） |
+| `active_run_feedback_text` | `正在处理上一条，请稍等一下~` | `text` 模式每轮生成期最多发送一次的安抚文案 |
+| `coalesce_active_run_followups` | `true` | 生成期内放行的多条实质补充自动合并，完成后统一触发一次 |
+| `exempt_admin` | `false` | 管理员是否豁免门禁与防抖 |
+| `whitelist_users` | `空` | 逗号/换行分隔的豁免用户 ID 白名单 |
+| `group_policy_mode` | `blacklist` | 群名单模式（`blacklist` 黑名单跳过 / `whitelist` 白名单仅生效） |
+| `group_policy_list` | `空` | 逗号/换行分隔的群号或 UMO 名单 |
+| `session_overrides` | `空` | 按群/UMO 覆盖参数的 JSON 对象（也可由 `/atgate on\|off` 维护） |
 | `log_intercept` | `true` | 是否在日志中打印详细的拦截原因与统计 |
 
 ---
 
 ## 管理与诊断指令
 
-- `/atgate`：查看当前门禁、防抖运行状态、模型决策统计与拦截明细（**仅管理员可用**）。
+以下命令**仅管理员可用**：
+
+- `/atgate` 或 `/atgate status`：查看当前门禁、防抖运行状态、当前会话生效策略、模型决策统计与拦截明细。
+- `/atgate on|off [gate|debounce|all] [here|global]`：热开关门禁或防抖（群聊默认作用于当前会话 `here`，私聊默认 `global`），并自动尝试持久化配置。
+- `/atgate reset [user_id|all]`：一键清理卡住的防抖缓冲区、活跃运行锁与计数窗口。
+- `/atgate test <文本>`：干跑模拟测试当前引擎对指定文本的完整度判定、生成期意图判定、自适应窗口与耗时（不污染运行计数）。
+- `/atgate help`：查看指令帮助。
 
 输出示例：
 ```text
-🛡️ 【智能艾特门禁与消息防抖 v1.0.3 运行状态】
-• 门禁开关: 开启
-• 消息防抖: 开启 (超时: 8s, 阈值: 0.8)
-• 语义决策: 独立第三方API (Qwen/Qwen2.5-7B-Instruct, 协议=ChatCompletions, 决策调用: 12次)
-• 触发阈值: 2 次
-• 统计窗口: 30 秒
-• 纯空@拦截: 开启
-• 生成期抑制: 开启
-• 回复保护期: 5 秒
+🛡️ 【智能艾特门禁与消息防抖 v1.1.0 运行状态】
+• 全局门禁/防抖: 开 / 开
+• 当前会话策略 (全局默认): 门禁=开 / 防抖=开 (阈值=2, 窗口=30s, 超时=8.0s)
+• 自适应防抖: 开 (累计上限: 20s / 6条 / 500字)
+• 语义决策: 独立第三方API ([Studio]gemini-decision-2, 协议=DecisionsAPI, 决策调用: 12次)
+• 阈值配置: 完整度=0.8 / 艾特放行=0.5
+• 生成期联动: 抑制=开 / 反馈=reaction(第2次, 已发2次) / 补充汇聚=开(已汇聚3条)
+• 纯空@拦截: 开启 | 回复保护期: 5s
+• 防抖统计: 截留 9 / 合并 4 / 超时重放 2 / 上限刷新 1 / 短路 15
+• 分类 API: 调用 21 / 失败 0 / 平均耗时 310ms
 • 门禁拦截总计: 8 次
 • 拦截原因细分:
-  - chat_rejected(conf=0.95): 5 次
+  - jev_rejected: 5 次
   - empty_at_during_active_run: 3 次
 ```
 

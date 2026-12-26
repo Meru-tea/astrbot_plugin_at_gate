@@ -98,7 +98,7 @@ class JevClient:
 
         self.threshold: float = max(0.0, min(float(config.get("jev_threshold", 0.5)), 1.0))
         self.debounce_threshold: float = max(0.0, min(float(config.get("debounce_threshold", 0.8)), 1.0))
-        self.timeout: float = max(1.0, min(float(config.get("jev_timeout_seconds", 5.0)), 30.0))
+        self.timeout: float = max(1.0, min(float(config.get("jev_timeout_seconds", 10.0)), 30.0))
         self.judge_all: bool = bool(config.get("jev_judge_all", False))
 
     async def _get_http_session(self) -> Any:
@@ -111,6 +111,13 @@ class JevClient:
             or self._http_session.closed
             or self._http_loop is not loop
         ):
+            old_session = self._http_session
+            if old_session is not None and not old_session.closed and self._http_loop is loop:
+                try:
+                    await old_session.close()
+                except Exception:
+                    pass
+            # 若事件循环已切换，仅解除引用避免跨 loop 关闭异常
             self._http_session = aiohttp.ClientSession()
             self._http_loop = loop
         return self._http_session
@@ -126,9 +133,49 @@ class JevClient:
                 pass
 
     def _effective_chat_endpoint(self) -> str:
-        if self._systemone_unsupported and self.endpoint.endswith("/systemone"):
-            return self.endpoint.replace("/systemone", "/chat/completions")
+        if self.endpoint.endswith("/systemone"):
+            return self.endpoint.removesuffix("/systemone") + "/chat/completions"
         return self.endpoint
+
+    def _resolve_provider(self, umo: str | None = None) -> Any:
+        if self.provider_getter is None:
+            return None
+        if umo is not None:
+            try:
+                return self.provider_getter(umo)
+            except TypeError:
+                return self.provider_getter()
+        return self.provider_getter()
+
+    @staticmethod
+    def _format_bot_status(bot_status: str) -> str:
+        if bot_status == "generating_reply":
+            return "正在生成上一轮回答"
+        if bot_status == "just_replied_cooldown":
+            return "刚刚完成上一轮回复（处于回复保护冷却期内）"
+        return "空闲"
+
+    @staticmethod
+    def _format_completeness_context(
+        has_media: bool,
+        context: dict[str, Any] | None = None,
+    ) -> str:
+        ctx = context or {}
+        parts: list[str] = []
+        buffered_count = ctx.get("buffered_count")
+        if isinstance(buffered_count, int) and buffered_count > 1:
+            parts.append(f"已累计发送 {buffered_count} 条碎片")
+        elapsed_sec = ctx.get("elapsed_sec")
+        if isinstance(elapsed_sec, (int, float)) and elapsed_sec > 0:
+            parts.append(f"已等待 {elapsed_sec:.1f} 秒")
+        media_types = ctx.get("media_types") or []
+        if media_types:
+            parts.append(f"附带媒体: {', '.join(str(m) for m in media_types)}")
+        elif has_media or ctx.get("has_media"):
+            parts.append("附带图片/媒体")
+        if ctx.get("has_reply"):
+            parts.append("包含引用消息")
+        return f"（{'，'.join(parts)}）" if parts else ""
 
     def _record_api_call(self, started: float, ok: bool) -> None:
         self.stats_api_calls += 1
@@ -173,6 +220,8 @@ class JevClient:
         self,
         text: str,
         context: dict[str, Any] | None = None,
+        *,
+        umo: str | None = None,
     ) -> tuple[bool, float, str]:
         """判断是否回复当前 @ 消息（过滤生成期催促与重复连点）"""
         if not self.enabled:
@@ -189,13 +238,13 @@ class JevClient:
 
         if self.reuse_astrbot_provider and self.provider_getter is not None:
             try:
-                provider = self.provider_getter()
+                provider = self._resolve_provider(umo)
                 if provider is not None:
                     return await self._eval_should_respond_via_provider(provider, text, ctx)
             except Exception as e:
                 return True, -1.0, f"native_provider_failed: {e}"
 
-        return True, 1.0, "no_provider_available"
+        return True, -1.0, "no_provider_available"
 
     async def _post_decisions(
         self, payload: dict[str, Any]
@@ -239,7 +288,7 @@ class JevClient:
     async def _eval_should_respond_via_decisions(
         self, text: str, ctx: dict[str, Any]
     ) -> tuple[bool, float, str]:
-        bot_status = "正在生成上一轮回答" if ctx.get("bot_status") == "generating_reply" else "空闲"
+        bot_status = self._format_bot_status(str(ctx.get("bot_status", "idle")))
         prev_text = ctx.get("previous_text", "") or "无"
         at_count = ctx.get("at_count", 1)
         input_text = (
@@ -275,11 +324,12 @@ class JevClient:
         )
 
     async def _eval_completeness_via_decisions(
-        self, text: str, has_media: bool
+        self, text: str, has_media: bool, context: dict[str, Any] | None = None
     ) -> tuple[bool, float, str]:
+        ctx_hint = self._format_completeness_context(has_media, context)
         payload = {
             "model": self.model,
-            "input": f"{text}（附带图片/媒体）" if has_media else text,
+            "input": f"{text}{ctx_hint}",
             "questions": {
                 "complete": {
                     "type": "noul",
@@ -340,7 +390,7 @@ class JevClient:
             async with session.post(self.endpoint, headers=headers, json=payload, allow_redirects=False, timeout=req_timeout) as response:
                 if response.status == 404:
                     self._systemone_unsupported = True
-                    fallback_chat_url = self.endpoint.replace("/systemone", "/chat/completions")
+                    fallback_chat_url = self.endpoint.removesuffix("/systemone") + "/chat/completions"
                     return await self._eval_should_respond_via_chat(fallback_chat_url, text, ctx)
                 if response.status != 200:
                     err_text = await response.text()
@@ -374,12 +424,13 @@ class JevClient:
             "判定规则：\n"
             "1. 若机器人正在生成上一轮回答，用户因等待不耐烦而连击@、发送纯空@或纯催促词（如'?'、'在吗'、'快点'），判定 should_respond=false。\n"
             "2. 若用户提出了明确的新问题、需求补充、变更或有实质交流诉求，判定 should_respond=true。\n"
-            "请严格只返回如下格式的 JSON 对象，不要输出任何多余字符：\n"
-            '{"should_respond": true/false, "confidence": 0.0~1.0, "reason": "简述原因"}'
+            "请严格只返回如下格式的 JSON 对象，不要输出任何多余字符（confidence 表示你对当前布尔判定的确信度，取值 0.5~1.0）：\n"
+            '{"should_respond": true/false, "confidence": 0.5~1.0, "reason": "简述原因"}'
         )
+        bot_status = self._format_bot_status(str(ctx.get("bot_status", "idle")))
         user_prompt = (
             f"【对话状态】\n"
-            f"机器人状态: {'正在生成上一轮回答' if ctx.get('bot_status') == 'generating_reply' else '空闲'}\n"
+            f"机器人状态: {bot_status}\n"
             f"当前连续@次数: {ctx.get('at_count', 1)}\n"
             f"上一轮提问: {ctx.get('previous_text', '无')}\n"
             f"【最新到达消息】\n"
@@ -392,7 +443,7 @@ class JevClient:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.1,
-            "max_tokens": 120,
+            "max_tokens": 512,
         }
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
 
@@ -420,7 +471,7 @@ class JevClient:
             if not choices:
                 self._record_api_call(started, False)
                 return True, -1.0, "chat_empty_choices"
-            content = choices[0].get("message", {}).get("content", "").strip()
+            content = str(choices[0].get("message", {}).get("content") or "").strip()
             res = self._parse_json_result(
                 content, field_name="should_respond", source="chat", threshold=self.threshold
             )
@@ -442,23 +493,25 @@ class JevClient:
             "判定规则：\n"
             "1. 若机器人正在生成上一轮回答，用户因等待不耐烦而连击@、发送纯空@或纯催促词（如'?'、'在吗'、'快点'），判定 should_respond=false。\n"
             "2. 若用户提出了明确的新问题、需求补充、变更或有实质交流诉求，判定 should_respond=true。\n"
-            "请严格只返回如下格式的 JSON 对象，不要输出任何多余字符：\n"
-            '{"should_respond": true/false, "confidence": 0.0~1.0, "reason": "简述原因"}'
+            "请严格只返回如下格式的 JSON 对象，不要输出任何多余字符（confidence 表示你对当前布尔判定的确信度，取值 0.5~1.0）：\n"
+            '{"should_respond": true/false, "confidence": 0.5~1.0, "reason": "简述原因"}'
         )
+        bot_status = self._format_bot_status(str(ctx.get("bot_status", "idle")))
         user_prompt = (
             f"【对话状态】\n"
-            f"机器人状态: {'正在生成上一轮回答' if ctx.get('bot_status') == 'generating_reply' else '空闲'}\n"
+            f"机器人状态: {bot_status}\n"
             f"当前连续@次数: {ctx.get('at_count', 1)}\n"
             f"上一轮提问: {ctx.get('previous_text', '无')}\n"
             f"【最新到达消息】\n"
             f"{text}\n"
         )
+        started = time.monotonic()
         try:
             kwargs: dict[str, Any] = {
                 "prompt": user_prompt,
                 "system_prompt": system_prompt,
                 "temperature": 0.1,
-                "max_tokens": 120,
+                "max_tokens": 512,
             }
             if self.astrbot_model_name:
                 kwargs["model"] = self.astrbot_model_name
@@ -467,13 +520,17 @@ class JevClient:
             except TypeError:
                 kwargs.pop("max_tokens", None)
                 resp = await asyncio.wait_for(provider.text_chat(**kwargs), timeout=self.timeout)
-            content = getattr(resp, "completion_text", "") or str(resp)
-            return self._parse_json_result(
+            content = str(getattr(resp, "completion_text", "") or str(resp))
+            res = self._parse_json_result(
                 content, field_name="should_respond", source="native_llm", threshold=self.threshold
             )
+            self._record_api_call(started, res[1] >= 0.0)
+            return res
         except asyncio.TimeoutError:
+            self._record_api_call(started, False)
             return True, -1.0, f"native_timeout_{self.timeout}s"
         except Exception as e:
+            self._record_api_call(started, False)
             return True, -1.0, f"native_exception: {e}"
 
     # ==================== 2. 句子完整度评估（防抖核心） ====================
@@ -482,6 +539,9 @@ class JevClient:
         self,
         text: str,
         has_media: bool = False,
+        *,
+        context: dict[str, Any] | None = None,
+        umo: str | None = None,
     ) -> tuple[bool, float, str]:
         """判断用户发来的消息是否已经表达完整（是否适合交给模型开始回复）。
 
@@ -511,30 +571,42 @@ class JevClient:
         # 优先使用配置的模型进行判定
         if bool(self.api_key):
             if self.is_decisions_api:
-                return await self._eval_completeness_via_decisions(stripped, has_media)
+                return await self._eval_completeness_via_decisions(stripped, has_media, context=context)
             if self.is_chat_completions or not self.is_jev_model or self._systemone_unsupported:
                 return await self._eval_completeness_via_chat(
-                    self._effective_chat_endpoint(), stripped, has_media
+                    self._effective_chat_endpoint(), stripped, has_media, context=context
                 )
-            return await self._eval_completeness_via_systemone(stripped, has_media)
+            return await self._eval_completeness_via_systemone(stripped, has_media, context=context)
 
         # 零配置复用原生 Provider
         if self.reuse_astrbot_provider and self.provider_getter is not None:
             try:
-                provider = self.provider_getter()
+                provider = self._resolve_provider(umo)
                 if provider is not None:
-                    return await self._eval_completeness_via_provider(provider, stripped, has_media)
-            except Exception as e:
+                    return await self._eval_completeness_via_provider(provider, stripped, has_media, context=context)
+            except Exception:
                 pass
 
         # 启发式规则兜底
         return self._heuristic_completeness(stripped, has_media)
 
     async def _eval_completeness_via_systemone(
-        self, text: str, has_media: bool
+        self, text: str, has_media: bool, context: dict[str, Any] | None = None
     ) -> tuple[bool, float, str]:
         """TypeSafe JEV 官方原生完整性判定"""
-        state = {"message": text}
+        ctx = context or {}
+        state: dict[str, Any] = {
+            "message": text,
+            "has_media": bool(has_media or ctx.get("has_media")),
+        }
+        if ctx.get("buffered_count"):
+            state["buffered_count"] = ctx["buffered_count"]
+        if ctx.get("elapsed_sec") is not None:
+            state["elapsed_sec"] = ctx["elapsed_sec"]
+        if ctx.get("media_types"):
+            state["media_types"] = ctx["media_types"]
+        if ctx.get("has_reply"):
+            state["has_reply"] = True
         questions = {
             "complete": {
                 "type": "noul",
@@ -560,8 +632,8 @@ class JevClient:
             async with session.post(self.endpoint, headers=headers, json=payload, allow_redirects=False, timeout=req_timeout) as response:
                 if response.status == 404:
                     self._systemone_unsupported = True
-                    fallback_chat_url = self.endpoint.replace("/systemone", "/chat/completions")
-                    return await self._eval_completeness_via_chat(fallback_chat_url, text, has_media)
+                    fallback_chat_url = self.endpoint.removesuffix("/systemone") + "/chat/completions"
+                    return await self._eval_completeness_via_chat(fallback_chat_url, text, has_media, context=context)
                 if response.status != 200:
                     self._record_api_call(started, False)
                     return self._heuristic_completeness(text, has_media)
@@ -582,7 +654,7 @@ class JevClient:
             return self._heuristic_completeness(text, has_media)
 
     async def _eval_completeness_via_chat(
-        self, endpoint: str, text: str, has_media: bool
+        self, endpoint: str, text: str, has_media: bool, context: dict[str, Any] | None = None
     ) -> tuple[bool, float, str]:
         system_prompt = (
             "你是一个句子完整性与防抖分类器。请判断用户发来的群聊/私聊消息是否已经表达完整，"
@@ -590,10 +662,11 @@ class JevClient:
             "规则：\n"
             "1. 完整的提问、独立句子、完整诉求：is_complete=true\n"
             "2. 明显的未完结从句、话没说完（如'那个'、'如果明天'、'我想问下'、'因为'）：is_complete=false\n"
-            "请只输出 JSON 对象：\n"
-            '{"is_complete": true/false, "confidence": 0.0~1.0, "reason": "简述原因"}'
+            "请只输出 JSON 对象（confidence 表示你对当前布尔判定的确信度，取值 0.5~1.0）：\n"
+            '{"is_complete": true/false, "confidence": 0.5~1.0, "reason": "简述原因"}'
         )
-        user_prompt = f"用户消息：\n{text}"
+        ctx_hint = self._format_completeness_context(has_media, context)
+        user_prompt = f"用户消息{ctx_hint}：\n{text}"
         payload = {
             "model": self.model,
             "messages": [
@@ -601,7 +674,7 @@ class JevClient:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.1,
-            "max_tokens": 120,
+            "max_tokens": 512,
         }
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
 
@@ -628,7 +701,7 @@ class JevClient:
             if not choices:
                 self._record_api_call(started, False)
                 return self._heuristic_completeness(text, has_media)
-            content = choices[0].get("message", {}).get("content", "").strip()
+            content = str(choices[0].get("message", {}).get("content") or "").strip()
             res = self._parse_json_result(
                 content,
                 field_name="is_complete",
@@ -645,23 +718,25 @@ class JevClient:
             return self._heuristic_completeness(text, has_media)
 
     async def _eval_completeness_via_provider(
-        self, provider: Any, text: str, has_media: bool
+        self, provider: Any, text: str, has_media: bool, context: dict[str, Any] | None = None
     ) -> tuple[bool, float, str]:
         system_prompt = (
             "你是一个句子完整性分类器。请判断用户发来的消息是否已经表达完整，适合机器人立即开始回复，无需等待用户补充碎句。\n"
             "判定标准：\n"
             "1. 独立完整的提问、陈述、对话诉求：is_complete=true\n"
             "2. 话没说完、条件句片段（如'那个'、'如果明天'、'我想问下'、'还有'）：is_complete=false\n"
-            "请只输出 JSON 对象：\n"
-            '{"is_complete": true/false, "confidence": 0.0~1.0, "reason": "简述原因"}'
+            "请只输出 JSON 对象（confidence 表示你对当前布尔判定的确信度，取值 0.5~1.0）：\n"
+            '{"is_complete": true/false, "confidence": 0.5~1.0, "reason": "简述原因"}'
         )
-        user_prompt = f"待判定内容：\n{text}"
+        ctx_hint = self._format_completeness_context(has_media, context)
+        user_prompt = f"待判定内容{ctx_hint}：\n{text}"
+        started = time.monotonic()
         try:
             kwargs: dict[str, Any] = {
                 "prompt": user_prompt,
                 "system_prompt": system_prompt,
                 "temperature": 0.1,
-                "max_tokens": 120,
+                "max_tokens": 512,
             }
             if self.astrbot_model_name:
                 kwargs["model"] = self.astrbot_model_name
@@ -670,7 +745,7 @@ class JevClient:
             except TypeError:
                 kwargs.pop("max_tokens", None)
                 resp = await asyncio.wait_for(provider.text_chat(**kwargs), timeout=self.timeout)
-            content = getattr(resp, "completion_text", "") or str(resp)
+            content = str(getattr(resp, "completion_text", "") or str(resp))
             res = self._parse_json_result(
                 content,
                 field_name="is_complete",
@@ -678,9 +753,12 @@ class JevClient:
                 threshold=self.debounce_threshold,
             )
             if res[1] < 0.0:
+                self._record_api_call(started, False)
                 return self._heuristic_completeness(text, has_media)
+            self._record_api_call(started, True)
             return res
         except Exception:
+            self._record_api_call(started, False)
             return self._heuristic_completeness(text, has_media)
 
     def _fast_complete_check(self, text: str) -> tuple[bool, float, str] | None:
@@ -690,7 +768,9 @@ class JevClient:
             return None
         terminal_puncts = ("。", "！", "!", "？", "?", "～", "~")
         if any(t.endswith(p) for p in terminal_puncts) and len(t) >= 2:
-            return True, 0.95, "rule_terminal_punct"
+            substantive = re.sub(r"[\s\?？!！\.。…~～、，,\-_/]+", "", t)
+            if substantive:
+                return True, 0.95, "rule_terminal_punct"
         common_complete_words = (
             "晚安", "早安", "午安", "好的", "好", "在吗", "在么", "你好", "您好",
             "hi", "hello", "收到", "谢谢", "谢啦", "多谢", "再见", "拜拜", "是的",
@@ -759,6 +839,7 @@ class JevClient:
     ) -> tuple[bool, float, str]:
         cleaned = re.sub(r"<think>.*?</think>", "", str(content or ""), flags=re.DOTALL).strip()
         res: dict[str, Any] | None = None
+        saw_dict = False
         decoder = json.JSONDecoder()
         for idx, ch in enumerate(cleaned):
             if ch != "{":
@@ -768,16 +849,24 @@ class JevClient:
             except Exception:
                 continue
             if isinstance(candidate, dict):
-                res = candidate
-                break
+                saw_dict = True
+                if field_name in candidate:
+                    res = candidate
+                    break
         if res is None:
+            if saw_dict:
+                return True, -1.0, f"{source}_missing_field:{field_name}"
             return True, -1.0, f"{source}_invalid_json: {cleaned[:40]}"
 
-        raw_decision = self._parse_bool(res.get(field_name, True), True)
-        try:
-            confidence = float(res.get("confidence", 0.9 if raw_decision else 0.1))
-        except Exception:
-            confidence = 0.9 if raw_decision else 0.1
+        raw_decision = self._parse_bool(res[field_name], True)
+        raw_conf = res.get("confidence", 0.9)
+        if raw_conf is None or raw_conf == "":
+            confidence = 0.9
+        else:
+            try:
+                confidence = float(raw_conf)
+            except Exception:
+                confidence = 0.9
         confidence = max(0.0, min(1.0, confidence))
 
         score = confidence if raw_decision else (1.0 - confidence)

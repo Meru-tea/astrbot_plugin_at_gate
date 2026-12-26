@@ -21,6 +21,9 @@ class AtRecord:
     has_media: bool
 
 
+_ACTIVE_RUN_TIMEOUT_SEC = 180.0
+
+
 @dataclass
 class Decision:
     should_block: bool
@@ -28,6 +31,7 @@ class Decision:
     at_count: int
     is_active_run: bool
     score: float | None = None
+    should_send_feedback: bool = False
 
 
 def is_at_bot(event: Any) -> bool:
@@ -49,9 +53,13 @@ def is_at_bot(event: Any) -> bool:
     message = getattr(message_obj, "message", []) or []
     for comp in message:
         cname = type(comp).__name__
-        if cname in ("At", "AtComp", "AtAll") or "At" in cname:
-            qq = str(getattr(comp, "qq", ""))
-            if qq in (self_id, "all") or getattr(comp, "all", False):
+        raw_type = getattr(comp, "type", "")
+        comp_type = str(getattr(raw_type, "value", raw_type) or "").lower()
+        if cname in ("At", "AtComp", "AtAll") or cname.endswith("At") or comp_type in ("at", "atall"):
+            qq = str(getattr(comp, "qq", "") or "")
+            if cname == "AtAll" or comp_type == "atall" or qq == "all" or getattr(comp, "all", False):
+                return True
+            if self_id and qq == self_id:
                 return True
     return False
 
@@ -91,14 +99,17 @@ class AtGatekeeper:
         self._active_runs: dict[tuple[str, str], float] = {}
         # key: (umo, sender_id) -> text of current in-flight question
         self._active_run_questions: dict[tuple[str, str], str] = {}
-        # key: umo -> set(sender_id) currently active in this umo
-        self._active_umo_runs: dict[str, set[str]] = {}
+        # key: (umo, sender_id) -> blocked count during current active run
+        self._active_run_blocked_counts: dict[tuple[str, str], int] = {}
+        # key: (umo, sender_id) set where feedback was already sent in current run
+        self._active_run_feedback_sent: set[tuple[str, str]] = set()
         # key: (umo, sender_id) -> last_reply_timestamp
         self._last_reply_times: dict[tuple[str, str], float] = {}
-        # 拦截统计
+        # 拦截与反馈统计
         self.stats_intercepted_total: int = 0
         self.stats_intercepted_by_reason: dict[str, int] = {}
         self.stats_jev_evaluations: int = 0
+        self.stats_feedback_sent: int = 0
 
     def update_config(self, config: dict[str, Any]) -> None:
         self.enabled: bool = bool(config.get("enabled", True))
@@ -116,6 +127,14 @@ class AtGatekeeper:
         )
         self.min_distinct_length: int = int(config.get("min_distinct_length", 3))
         self.log_intercept: bool = bool(config.get("log_intercept", True))
+
+        fb_mode = str(config.get("active_run_feedback_mode", "none") or "none").strip().lower()
+        self.active_run_feedback_mode: str = fb_mode if fb_mode in ("none", "reaction", "text") else "none"
+        self.active_run_feedback_after: int = max(1, int(config.get("active_run_feedback_after", 2)))
+        self.active_run_feedback_emoji: str = str(config.get("active_run_feedback_emoji", "⏳") or "⏳").strip()
+        self.active_run_feedback_text: str = str(
+            config.get("active_run_feedback_text", "正在处理上一条，请稍等一下~") or "正在处理上一条，请稍等一下~"
+        ).strip()
 
         raw_keywords = config.get(
             "rush_keywords",
@@ -144,9 +163,10 @@ class AtGatekeeper:
         self._active_runs[key] = ts
         if question_text:
             self._active_run_questions[key] = self.clean_text(question_text)
-        if umo not in self._active_umo_runs:
-            self._active_umo_runs[umo] = set()
-        self._active_umo_runs[umo].add(str(sender_id))
+        else:
+            self._active_run_questions.pop(key, None)
+        self._active_run_blocked_counts.pop(key, None)
+        self._active_run_feedback_sent.discard(key)
 
     def mark_run_done(
         self,
@@ -161,19 +181,50 @@ class AtGatekeeper:
         key = (umo, str(sender_id))
         self._active_runs.pop(key, None)
         self._active_run_questions.pop(key, None)
-        if umo in self._active_umo_runs:
-            self._active_umo_runs[umo].discard(str(sender_id))
-            if not self._active_umo_runs[umo]:
-                self._active_umo_runs.pop(umo, None)
+        self._active_run_blocked_counts.pop(key, None)
+        self._active_run_feedback_sent.discard(key)
         if succeeded:
             self._last_reply_times[key] = ts
 
+    def reset_state(
+        self,
+        *,
+        umo: str | None = None,
+        sender_id: str | None = None,
+    ) -> int:
+        """按全局 / 会话 / 用户清理门禁状态，返回清理的记录键数量。"""
+        def _match(k: tuple[str, str]) -> bool:
+            if umo is not None and k[0] != umo:
+                return False
+            if sender_id is not None and k[1] != str(sender_id):
+                return False
+            return True
+
+        removed = 0
+        for mapping in (
+            self._history,
+            self._active_runs,
+            self._active_run_questions,
+            self._last_reply_times,
+            self._active_run_blocked_counts,
+        ):
+            keys = [k for k in list(mapping.keys()) if _match(k)]
+            for k in keys:
+                mapping.pop(k, None)
+                removed += 1
+        sent_keys = [k for k in list(self._active_run_feedback_sent) if _match(k)]
+        for k in sent_keys:
+            self._active_run_feedback_sent.discard(k)
+            removed += 1
+        return removed
+
     def clean_text(self, text: str) -> str:
-        """清理纯文本（去除首尾空白、常见 At 标记残留）"""
+        """清理纯文本（去除首尾空白、常见 At 标记残留，保留邮箱/装饰器/无空格粘连正文）"""
         if not text:
             return ""
         t = re.sub(r"\[At:[^\]]+\]", "", text)
-        t = re.sub(r"@\S+", "", t)
+        t = re.sub(r"\[CQ:at,[^\]]+\]", "", t)
+        t = re.sub(r"(?:^|[ \t])@[^\s@]+(?=[ \t])", " ", t)
         return t.strip()
 
     def is_rush_phrase(self, text: str) -> bool:
@@ -198,10 +249,15 @@ class AtGatekeeper:
         raw_text: str,
         has_media: bool = False,
         now: float | None = None,
+        *,
+        at_threshold: int | None = None,
+        window_seconds: float | None = None,
     ) -> Decision:
         """评估一条到达的消息是否应当被智能门禁拦截（支持 JEV 语义模型决策与规则兜底）"""
         ts = now if now is not None else time.time()
         key = (umo, str(sender_id))
+        eff_threshold = self.at_threshold if at_threshold is None else int(at_threshold)
+        eff_window = self.window_seconds if window_seconds is None else float(window_seconds)
 
         if not self.enabled:
             return Decision(should_block=False, reason="plugin_disabled", at_count=0, is_active_run=False)
@@ -212,28 +268,26 @@ class AtGatekeeper:
         text = self.clean_text(raw_text)
         is_empty = (not text) and (not has_media)
 
-        # 检查当前是否处于活跃生成中（超时超过 120s 视作孤儿丢弃）
+        # 检查当前是否处于活跃生成中（超时超过 180s 视作孤儿丢弃）
         is_active = False
         in_flight_question = ""
         if key in self._active_runs:
             run_start = self._active_runs[key]
-            if ts - run_start < 120.0:
+            if ts - run_start < _ACTIVE_RUN_TIMEOUT_SEC:
                 is_active = True
                 in_flight_question = self._active_run_questions.get(key, "")
             else:
                 self._active_runs.pop(key, None)
                 self._active_run_questions.pop(key, None)
-        else:
-            # 双重感知：检查 AstrBot 核心是否有活跃的 Agent Runner（无缝兼容各类陪伴插件的长耗时生成）
-            try:
-                from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
-                if umo in _ACTIVE_AGENT_RUNNERS:
-                    is_active = True
-            except Exception:
-                pass
+                self._active_run_blocked_counts.pop(key, None)
+                self._active_run_feedback_sent.discard(key)
+
+        last_reply = self._last_reply_times.get(key, 0.0)
+        is_within_cooldown = (last_reply > 0.0) and ((ts - last_reply) < self.cooldown_after_reply_sec)
+
         # 统计滑动时间窗口历史
         records = self._history.setdefault(key, [])
-        cutoff = ts - self.window_seconds
+        cutoff = ts - eff_window
         records = [r for r in records if r.timestamp >= cutoff]
         records.append(AtRecord(timestamp=ts, text=text, has_media=has_media))
         self._history[key] = records
@@ -244,33 +298,45 @@ class AtGatekeeper:
         if is_empty and self.suppress_empty_at and not self.jev_client.judge_all:
             if is_active and self.suppress_during_active_run:
                 return self._intercept("empty_at_during_active_run", key, ts, text, has_media, is_active)
-            last_reply = self._last_reply_times.get(key, 0.0)
-            if (ts - last_reply) < self.cooldown_after_reply_sec:
+            if is_within_cooldown:
                 return self._intercept("empty_at_within_reply_cooldown", key, ts, text, has_media, is_active)
-            if count > self.at_threshold:
+            if count > eff_threshold:
                 return self._intercept(f"empty_at_threshold_exceeded(count={count})", key, ts, text, has_media, is_active)
 
-        # 2. 如果启用了 JEV 语义模型，当满足触发条件时优先交由 JEV 模型做出概率判定
+        # 2. 如果启用了 JEV 语义模型，仅在满足门禁触发条件时才交由模型做出概率判定
         needs_jev_judgment = False
         if self.jev_client.is_available:
             if is_active and self.suppress_during_active_run:
                 needs_jev_judgment = True
-            elif count > self.at_threshold:
+            elif count > eff_threshold:
                 needs_jev_judgment = True
-            elif self.jev_client.judge_all:
+            elif is_empty and is_within_cooldown and self.jev_client.judge_all:
                 needs_jev_judgment = True
 
         if needs_jev_judgment:
             self.stats_jev_evaluations += 1
+            prev_non_empty = next((r.text for r in reversed(records[:-1]) if r.text), "")
+            previous_text = in_flight_question or prev_non_empty
+            bot_status = (
+                "generating_reply"
+                if is_active
+                else ("just_replied_cooldown" if is_within_cooldown else "idle")
+            )
+            status_desc = (
+                "正在生成回答"
+                if is_active
+                else ("刚回复完成（冷却保护期内）" if is_within_cooldown else "空闲")
+            )
             context = {
-                "bot_status": "generating_reply" if is_active else "idle",
+                "bot_status": bot_status,
                 "at_count": count,
-                "previous_text": in_flight_question or (records[-2].text if len(records) >= 2 else ""),
-                "dialogue_context": f"用户在最近{self.window_seconds:.0f}秒内连续@了{count}次，上一轮状态为{'正在生成回答' if is_active else '空闲'}。",
+                "previous_text": previous_text,
+                "dialogue_context": f"用户在最近{eff_window:.0f}秒内连续@了{count}次，上一轮状态为{status_desc}。",
             }
             should_respond, score, reason = await self.jev_client.evaluate_should_respond(
                 text=raw_text or "（纯艾特，无文字）",
                 context=context,
+                umo=umo,
             )
 
             # JEV 给出有效概率分数（score >= 0）
@@ -287,10 +353,10 @@ class AtGatekeeper:
                         is_active_run=is_active,
                         score=score,
                     )
-            # JEV 网络异常/超时等导致 score == -1 -> 降级走下面的规则兜底
+            # JEV 网络异常/超时/无可用Provider等导致 score == -1 -> 降级走下面的规则兜底
 
         # 3. 规则兜底逻辑（JEV未配置或调用降级）
-        is_rush = self.is_rush_phrase(raw_text) and (not has_media)
+        is_rush = (not is_empty) and self.is_rush_phrase(raw_text) and (not has_media)
 
         # 3.1 活跃生成中
         if is_active and self.suppress_during_active_run:
@@ -300,8 +366,6 @@ class AtGatekeeper:
                 return self._intercept("rush_during_active_run", key, ts, text, has_media, is_active)
 
         # 3.2 回复冷却期内
-        last_reply = self._last_reply_times.get(key, 0.0)
-        is_within_cooldown = (ts - last_reply) < self.cooldown_after_reply_sec
         if is_within_cooldown:
             if is_empty and self.suppress_empty_at:
                 return self._intercept("empty_at_within_reply_cooldown", key, ts, text, has_media, is_active)
@@ -309,9 +373,11 @@ class AtGatekeeper:
                 return self._intercept("rush_within_reply_cooldown", key, ts, text, has_media, is_active)
 
         # 3.3 窗口内频次超标
-        if count > self.at_threshold:
-            if is_empty and self.suppress_empty_at:
-                return self._intercept(f"empty_at_threshold_exceeded(count={count})", key, ts, text, has_media, is_active)
+        if count > eff_threshold:
+            if is_empty:
+                if self.suppress_empty_at:
+                    return self._intercept(f"empty_at_threshold_exceeded(count={count})", key, ts, text, has_media, is_active)
+                return Decision(should_block=False, reason="empty_at_allowed", at_count=count, is_active_run=is_active)
             if is_rush:
                 return self._intercept(f"rush_threshold_exceeded(count={count})", key, ts, text, has_media, is_active)
 
@@ -340,8 +406,27 @@ class AtGatekeeper:
         self.stats_intercepted_by_reason[bucket] = (
             self.stats_intercepted_by_reason.get(bucket, 0) + 1
         )
+        should_send_feedback = False
+        if is_active:
+            blocked_cnt = self._active_run_blocked_counts.get(key, 0) + 1
+            self._active_run_blocked_counts[key] = blocked_cnt
+            if (
+                self.active_run_feedback_mode != "none"
+                and key not in self._active_run_feedback_sent
+                and blocked_cnt >= self.active_run_feedback_after
+            ):
+                self._active_run_feedback_sent.add(key)
+                self.stats_feedback_sent += 1
+                should_send_feedback = True
         count = len(self._history.get(key, []))
-        return Decision(should_block=True, reason=reason, at_count=count, is_active_run=is_active, score=score)
+        return Decision(
+            should_block=True,
+            reason=reason,
+            at_count=count,
+            is_active_run=is_active,
+            score=score,
+            should_send_feedback=should_send_feedback,
+        )
 
     def cleanup_expired(self, now: float | None = None) -> None:
         """定期清理过期历史、冷却记录与超时状态"""
@@ -366,12 +451,18 @@ class AtGatekeeper:
         for k in expired_replies:
             self._last_reply_times.pop(k, None)
 
-        expired_runs = [k for k, start_ts in self._active_runs.items() if ts - start_ts > 180.0]
+        expired_runs = [
+            k for k, start_ts in self._active_runs.items() if ts - start_ts > _ACTIVE_RUN_TIMEOUT_SEC
+        ]
         for k in expired_runs:
             self._active_runs.pop(k, None)
             self._active_run_questions.pop(k, None)
-            umo, sender = k
-            if umo in self._active_umo_runs:
-                self._active_umo_runs[umo].discard(sender)
-                if not self._active_umo_runs[umo]:
-                    self._active_umo_runs.pop(umo, None)
+            self._active_run_blocked_counts.pop(k, None)
+            self._active_run_feedback_sent.discard(k)
+
+        orphan_blocked = [k for k in list(self._active_run_blocked_counts) if k not in self._active_runs]
+        for k in orphan_blocked:
+            self._active_run_blocked_counts.pop(k, None)
+        orphan_sent = [k for k in list(self._active_run_feedback_sent) if k not in self._active_runs]
+        for k in orphan_sent:
+            self._active_run_feedback_sent.discard(k)

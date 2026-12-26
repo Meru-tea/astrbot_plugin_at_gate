@@ -17,6 +17,30 @@
     "default": 8.0,
     "hint": "当用户句子未说完时，最多等待多少秒；超时后自动合并已收到的所有消息并发送给模型（默认 8 秒）。"
   },
+  "debounce_max_total_wait": {
+    "description": "防抖最大累计等待上限（秒）",
+    "type": "float",
+    "default": 20.0,
+    "hint": "从第一条碎片消息起算的最长等待秒数，防止用户持续连发导致无限重置延迟；设为 0 表示不限制（默认 20 秒）。"
+  },
+  "debounce_max_messages": {
+    "description": "防抖最大缓冲条数",
+    "type": "int",
+    "default": 6,
+    "hint": "同一轮防抖最多缓冲多少条碎句，达到上限后立即合并发送；设为 0 表示不限制（默认 6 条）。"
+  },
+  "debounce_max_chars": {
+    "description": "防抖最大缓冲字数",
+    "type": "int",
+    "default": 500,
+    "hint": "同一轮防抖累计文本达到该字符数后立即合并发送；设为 0 表示不限制（默认 500 字）。"
+  },
+  "debounce_adaptive_window": {
+    "description": "启用自适应防抖窗口",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后根据完整度分数动态缩放等待时间（越接近阈值等待越短，明显半截话给足窗口），兼顾低延迟与防抢答。"
+  },
   "debounce_threshold": {
     "description": "句子完整度判定阈值",
     "type": "float",
@@ -70,7 +94,7 @@
     "description": "独立模型名称 / ID",
     "type": "string",
     "default": "jev-latest",
-    "hint": "JEV 类填 jev-latest 或 typesafe/jev-1.14；普通大模型填 Qwen/Qwen2.5-7B-Instruct、deepseek-chat 等。非 JEV 模型会自动调用 Chat Completions 协议。"
+    "hint": "JEV 类填 jev-latest 或 typesafe/jev-1.14；Decisions API 填含 decision/decider 的模型名；普通大模型填 Qwen/Qwen2.5-7B-Instruct、deepseek-chat 等。非 JEV 模型会自动调用 Chat Completions 协议。"
   },
   "jev_threshold": {
     "description": "多次@需要回复判定阈值",
@@ -88,13 +112,13 @@
     "description": "纯空@也交由模型判定",
     "type": "bool",
     "default": false,
-    "hint": "默认关闭。关闭时纯空@走 0 Token 规则快速拦截（节省调用量）；开启时纯空@也交由模型判定。"
+    "hint": "默认关闭。关闭时纯空@走 0 Token 规则快速拦截（节省调用量）；开启时纯空@也交由模型判定（不会误调空闲期的第 1 条正常文本@）。"
   },
   "at_threshold": {
     "description": "多次@触发阈值",
     "type": "int",
     "default": 2,
-    "hint": "时间窗口内同一用户@机器人的次数大于该值时，开始执行意图识别与冗余拦截。默认 2（即第 2 次及以上开始评估）。"
+    "hint": "时间窗口内同一用户@机器人的次数大于该值时，开始执行意图识别与冗余拦截。默认 2（即第 3 次及以上开始评估）。"
   },
   "window_seconds": {
     "description": "滑动统计窗口（秒）",
@@ -113,6 +137,37 @@
     "type": "bool",
     "default": true,
     "hint": "当机器人在当前会话正在为该用户生成回答时，其后续发出的空@或催促词自动进入判定。"
+  },
+  "active_run_feedback_mode": {
+    "description": "生成期拦截低打扰反馈模式",
+    "type": "string",
+    "default": "none",
+    "options": ["none", "reaction", "text"],
+    "hint": "none: 完全静默；reaction: 优先使用平台原生表情回应（无原生支持时不刷屏）；text: 每轮生成期最多发送一次简短安抚提示。"
+  },
+  "active_run_feedback_after": {
+    "description": "触发反馈的生成期拦截次数",
+    "type": "int",
+    "default": 2,
+    "hint": "同一轮生成期间累计拦截达到多少次后发送一次低打扰反馈（默认第 2 次）。"
+  },
+  "active_run_feedback_emoji": {
+    "description": "表情回应符号 / Emoji ID",
+    "type": "string",
+    "default": "⏳",
+    "hint": "reaction 模式下使用的表情回应（OneBot 可填数字 emoji_id，如 128339）。"
+  },
+  "active_run_feedback_text": {
+    "description": "生成期短提示文案",
+    "type": "string",
+    "default": "正在处理上一条，请稍等一下~",
+    "hint": "text 模式下每轮生成期最多发送一次的安抚文案。"
+  },
+  "coalesce_active_run_followups": {
+    "description": "生成期实质补充自动汇聚",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，机器人在生成期间放行的多条实质性补充会自动合并暂存，待本轮完成后合并为一次追问触发，避免逐条连回。"
   },
   "cooldown_after_reply_sec": {
     "description": "回复刚发出后的收敛保护期（秒）",
@@ -137,6 +192,37 @@
     "type": "string",
     "default": "?,？,??,？？,在吗,在么,人呢,说话,快点,出来,喂,hi,hello,ciallo",
     "hint": "逗号分隔。当处于多次@或正在生成且降级走规则时，命中这些短语视为无意义催促，予以静默拦截。"
+  },
+  "exempt_admin": {
+    "description": "管理员豁免门禁与防抖",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后，AstrBot 管理员发送的消息直接跳过艾特门禁与前置防抖。"
+  },
+  "whitelist_users": {
+    "description": "豁免用户 ID 白名单",
+    "type": "string",
+    "default": "",
+    "hint": "逗号或换行分隔的用户 ID 列表，命中后跳过门禁与防抖。"
+  },
+  "group_policy_mode": {
+    "description": "群聊名单策略模式",
+    "type": "string",
+    "default": "blacklist",
+    "options": ["blacklist", "whitelist"],
+    "hint": "blacklist: 名单中的群关闭门禁与防抖；whitelist: 仅名单中的群生效（名单为空时默认全局生效）。"
+  },
+  "group_policy_list": {
+    "description": "群聊黑白名单（群号或 UMO）",
+    "type": "string",
+    "default": "",
+    "hint": "逗号或换行分隔的群号或 unified_msg_origin 列表。"
+  },
+  "session_overrides": {
+    "description": "按群/会话覆盖参数（JSON）",
+    "type": "text",
+    "default": "",
+    "hint": "JSON 对象，键为 unified_msg_origin 或群号，值支持 enabled / enable_debounce / debounce_timeout / at_threshold / window_seconds。也可直接用 /atgate on|off 热管理自动维护。"
   },
   "log_intercept": {
     "description": "输出拦截日志",
